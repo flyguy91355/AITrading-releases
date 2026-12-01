@@ -160,6 +160,22 @@ def trend_cfg(raw: dict | None) -> TrendConfig:
     return TrendConfig(period=out["period"], fast_period=out["fast_period"], slope_sessions=out["slope_sessions"])
 
 
+def signal_rules(cfg, tc: TrendConfig, side: str) -> dict:
+    """The rules a candidate list is built under (2026-12-01), stored with the list. side "long" (dip-buyer) or
+    "short" (short mirror; its config has rsi2_min instead of rsi2_max)."""
+    return {"trend_period": tc.period, "trend_fast": tc.fast_period, "trend_slope": tc.slope_sessions,
+            "strict_trend": bool(cfg.strict_trend), "vix_min": float(cfg.vix_min), "min_price": float(cfg.min_price),
+            "min_dollar_volume": float(cfg.min_dollar_volume),
+            "rsi2_limit": float(cfg.rsi2_max if side == "long" else cfg.rsi2_min)}
+
+
+def rules_changed(state: dict | None, rules: dict) -> bool:
+    """True when the stored list was built under other rules, or by a version that didn't record them: it must be
+    rebuilt before anything trades from it (on 2026-12-01 the v1.0.145 update kept a list built by the plain 200-day
+    rule, and the 9:35 shorts would have used it)."""
+    return (state or {}).get("rules") != rules
+
+
 def history_months(tc: TrendConfig) -> int:
     """Months of daily bars the evening refresh downloads: enough for the trend period plus its slope window (about
     20 trading days a month, with a month of room for holidays), and never less than the original 14."""

@@ -7268,7 +7268,9 @@ class DashboardState:
 
                 if cfg.enabled:
                     want = sdip.last_completed_session(sessions, today, hhmm)
-                    if (want and self._short_state.get("signal_date") != want
+                    # A new session's close, or (2026-12-01) a list built under other rules / by an older version.
+                    if (want and (self._short_state.get("signal_date") != want
+                                  or sdip.rules_changed(self._short_state, sdip.signal_rules(cfg, self._trend_cfg(), "short")))
                             and not self._short_refresh_in_progress
                             and not self._stress_dip_refresh_in_progress
                             and (self._short_refresh_retry_at is None
@@ -7340,6 +7342,7 @@ class DashboardState:
                 "computed_at": datetime.now().isoformat(timespec="seconds"),
                 "universe": len(tickers), "with_data": len(snaps), "candidates": cands,
                 "rank_by": cfg.rank_by, "trend_period": self._trend_cfg().period,
+                "rules": sdip.signal_rules(cfg, self._trend_cfg(), "short"),
                 # held shorts' profiles, for the cards of shorts no longer on the list and the
                 # Quant chart lines (2026-11-28)
                 "profiles": {t: vprof.as_dict(snaps[t].vp) for t in self._short_book
@@ -8110,7 +8113,9 @@ class DashboardState:
 
                 # 1) Signals for the newest final session.
                 want = sdip.last_completed_session(sessions, today, hhmm)
-                if (want and self._stress_dip_state.get("signal_date") != want
+                # A new session's close, or (2026-12-01) a list built under other rules / by an older version.
+                if (want and (self._stress_dip_state.get("signal_date") != want
+                              or sdip.rules_changed(self._stress_dip_state, sdip.signal_rules(cfg, self._trend_cfg(), "long")))
                         and not self._stress_dip_refresh_in_progress
                         and (self._stress_dip_refresh_retry_at is None
                              or datetime.now() >= self._stress_dip_refresh_retry_at)):
@@ -8184,6 +8189,7 @@ class DashboardState:
                 "computed_at": datetime.now().isoformat(timespec="seconds"),
                 "universe": len(tickers), "with_data": len(snaps), "candidates": cands,
                 "rank_by": cfg.rank_by, "trend_period": self._trend_cfg().period,
+                "rules": sdip.signal_rules(cfg, self._trend_cfg(), "long"),
                 # held dip positions' profiles, for the Quant chart lines (2026-11-28)
                 "profiles": {t: vprof.as_dict(snaps[t].vp) for t in self._stress_dip_book
                              if t in snaps and snaps[t].vp is not None},
