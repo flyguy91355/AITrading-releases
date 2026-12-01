@@ -80,6 +80,12 @@ SHORT_MIRROR_DEFAULTS = {
     # Strict long-term trend (2026-12-01): only clean downtrends -- close under the long-term average, that average
     # falling, the fast average under it (sdip.trend_ok). The trend numbers are shared (config section "trend").
     "strict_trend": True,
+    # Long-mode lock (2026-12-01, owner: "how about moving the stop to positive ground on all the positive stocks?",
+    # then "do both"): at each close while the market pause is off (long mode), a short in profit has its buy stop
+    # lowered to keep this % of the gain at that close; losers keep their stop. Backtest 2016-2026
+    # (docs/research/2026-12-01-short-regime-exit/): -4.5%/yr vs -5.9% for no lock, worst drop -45% vs -52%.
+    "long_mode_lock": True,
+    "long_mode_lock_pct": 75.0,
 }
 
 
@@ -116,6 +122,8 @@ class ShortMirrorConfig:
     tighten_floor_pct: float
     tighten_min_move_pct: float
     strict_trend: bool
+    long_mode_lock: bool
+    long_mode_lock_pct: float
 
 
 def short_mirror_cfg(raw: dict | None) -> ShortMirrorConfig:
@@ -157,7 +165,28 @@ def short_mirror_cfg(raw: dict | None) -> ShortMirrorConfig:
         tighten_floor_pct=float(merged["tighten_floor_pct"]),
         tighten_min_move_pct=float(merged["tighten_min_move_pct"]),
         strict_trend=_as_bool(merged["strict_trend"]),
+        long_mode_lock=_as_bool(merged["long_mode_lock"]),
+        long_mode_lock_pct=coerce_lock_pct(merged["long_mode_lock_pct"]),
     )
+
+
+def coerce_lock_pct(v) -> float:
+    """The long-mode lock's share of the gain to keep: 0 (the buy stop at the entry price) to 95 (%)."""
+    x = float(str(v).strip())
+    if not math.isfinite(x) or not 0 <= x <= 95:
+        raise ValueError(f"the long-mode lock must keep 0-95% of the gain, got {v!r}")
+    return x
+
+
+def long_mode_lock_price(entry, close, keep_pct: float) -> float | None:
+    """The buy stop that keeps keep_pct % of a short's gain at this close: entry - keep_pct% x (entry - close).
+    None for a short not in profit at the close (losers keep their stop) or an unusable price."""
+    if not (_finite(entry) and _finite(close)) or float(entry) <= 0 or float(close) <= 0:
+        return None
+    entry, close = float(entry), float(close)
+    if close >= entry:
+        return None
+    return entry - (float(keep_pct) / 100.0) * (entry - close)
 
 
 # ---------------------------------------------------------------- the rule

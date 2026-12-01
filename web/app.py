@@ -2255,6 +2255,10 @@ class DashboardState:
         self._short_logged: set = set()
         self._broker_check_logged_hour: str | None = None
         self._short_trail_retry_at: datetime | None = None
+        # Long-mode lock (2026-12-01): retry timer for a missing close, and buy-stop moves Alpaca refused outside
+        # regular hours (ticker -> "date|price"), so a refused move isn't re-sent every tick before the open.
+        self._short_lock_retry_at: datetime | None = None
+        self._short_move_refused: dict[str, str] = {}
         self._stress_dip_logged: set[str] = set()
         self._market_live_readings: MarketReadings | None = None
         # The dashboard market graph's source (2026-11-21): the close check's own finished
@@ -7290,6 +7294,8 @@ class DashboardState:
 
                 if self._short_book:
                     await self._short_update_trails(sessions, today, hhmm)
+                if self._short_book:
+                    await self._short_long_mode_lock(sessions, today, hhmm)
                 if self.broker_connected and self.order_manager:
                     await self._short_monitor(sessions, today, hhmm)
                     if self._short_book and smir.exit_window_open(sessions, today, hhmm, cfg):
@@ -7857,11 +7863,30 @@ class DashboardState:
                     if regular and b["last_price"] >= want_px:
                         await self._short_cover(t, f"price ${b['last_price']:.2f} is over the trail ${want_px:.2f}")
                         continue
+                    # Outside regular hours (2026-12-01): Alpaca rejects a stop the price is already through (this
+                    # account's own "stop price must be ... current price" rejections), and a stop only triggers in
+                    # regular hours anyway. Keep the resting stop; at the open the branch above buys it back.
+                    refused_key = f"{today}|{want_px:.2f}"
+                    if not regular and b["last_price"] >= want_px:
+                        await self._sm_log(f"Price ${b['last_price']:.2f} is already over the new buy stop ${want_px:.2f}"
+                                           f" -- keeping the current stop and buying it back at the open",
+                                           "warning", ticker=t, once_key=f"over-{t}-{refused_key}")
+                        continue
+                    if not regular and self._short_move_refused.get(t) == refused_key:
+                        continue
                     new_id = await broker.replace_order(sid, stop_price=want_px)
                     if new_id:
+                        self._short_move_refused.pop(t, None)
                         b["stop_order_id"] = new_id
                         await self._sm_log(f"Buy stop moved down to the trail: ${rest_px:.2f} -> ${want_px:.2f}",
                                            ticker=t)
+                    elif not regular:
+                        # Refused outside regular hours: cancelling would leave the short with no stop until the
+                        # open. Keep it; the open moves it (or buys the short back if the price is over it).
+                        self._short_move_refused[t] = refused_key
+                        await self._sm_log(f"Alpaca refused moving the buy stop to ${want_px:.2f} outside regular hours"
+                                           f" -- keeping the current stop (${rest_px:.2f}) and retrying at the open",
+                                           "warning", ticker=t, once_key=f"refused-{t}-{refused_key}")
                     else:
                         await broker.cancel_order(sid)
                         st = await self._short_wait_terminal(sid, 10)
@@ -7935,6 +7960,49 @@ class DashboardState:
                 await self._sm_log(f"Trail lowered to ${new:.2f} (was ${old:.2f}) -- low since the short "
                                    f"${low:.2f} ({drop:.1f}% under the short)", "success", ticker=t)
         self._short_trail_retry_at = datetime.now() + timedelta(minutes=10) if missing else None
+        await asyncio.to_thread(_save_short_mirror_book, dict(self._short_book))
+
+    async def _short_long_mode_lock(self, sessions: list[dict], today: str, hhmm: str) -> None:
+        """Long-mode lock (2026-12-01, owner: "how about moving the stop to positive ground on all the positive
+        stocks? not sur what to do with negitive ones.. test that", then "do both"). Once the newest session's daily
+        bars are final and the market pause is off (long mode), each short in profit at that close has its buy stop
+        lowered to keep long_mode_lock_pct of the gain (smir.long_mode_lock_price). Losers keep their stop. Once per
+        session per short, never raised; it lives in book["trail"] like the nightly trail, and _short_monitor moves
+        the resting stop (or buys the short back at the open if the price is already over it). Backtest:
+        docs/research/2026-12-01-short-regime-exit/."""
+        cfg = self._short_cfg()
+        if not cfg.long_mode_lock or self._market_pause_active():
+            return
+        want = sdip.last_completed_session(sessions, today, hhmm)
+        if not want:
+            return
+        todo = [t for t, b in self._short_book.items()
+                if b.get("lock_session") != want and str(b.get("entry_date", "9999")) <= want]
+        if not todo:
+            return
+        if self._short_lock_retry_at and datetime.now() < self._short_lock_retry_at:
+            return
+        data = await asyncio.to_thread(_sd_recent_closes, todo)
+        missing = False
+        for t in todo:
+            b = self._short_book.get(t)
+            if b is None:
+                continue
+            rows = [c for d, c in data.get(t, []) if d == want]
+            if not rows or not is_usable_price(rows[-1]):
+                missing = True          # Yahoo doesn't have that session yet: try again later
+                continue
+            close = float(rows[-1])
+            b["lock_session"] = want
+            new = smir.long_mode_lock_price(b.get("entry_price"), close, cfg.long_mode_lock_pct)
+            if new is not None and new > 0 and new < smir.effective_stop(b) - 0.005:
+                old = smir.effective_stop(b)
+                b["trail"] = new
+                gain = (float(b["entry_price"]) - close) * float(b["qty"])
+                await self._sm_log(f"Long mode: buy stop lowered to ${new:.2f} (was ${old:.2f}) to keep "
+                                   f"{cfg.long_mode_lock_pct:g}% of the ${gain:,.2f} gain at the {want} close "
+                                   f"${close:.2f} (shorted @ ${float(b['entry_price']):.2f})", "success", ticker=t)
+        self._short_lock_retry_at = datetime.now() + timedelta(minutes=10) if missing else None
         await asyncio.to_thread(_save_short_mirror_book, dict(self._short_book))
 
     async def _short_exits(self, today: str, sessions: list[dict]) -> None:
@@ -11945,6 +12013,9 @@ async def save_settings(payload: dict):
         # Strict long-term trend (2026-12-01): per-strategy switch, shared numbers.
         "stress_dip.strict_trend": lambda v: v == "true",
         "short_mirror.strict_trend": lambda v: v == "true",
+        # Long-mode lock (2026-12-01).
+        "short_mirror.long_mode_lock": lambda v: v == "true",
+        "short_mirror.long_mode_lock_pct": smir.coerce_lock_pct,
         "trend.period": sdip.coerce_trend_period,
         "trend.fast_period": sdip.coerce_trend_fast,
         "trend.slope_sessions": sdip.coerce_trend_slope,

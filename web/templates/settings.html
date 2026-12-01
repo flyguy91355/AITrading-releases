@@ -734,6 +734,26 @@ input[type=time].setting-input { font-family: monospace; }
       </div>
       <div class="setting-row">
         <div>
+          <div class="setting-label">Short Mirror: Lock In Winners in Long Mode <button type="button" class="info-btn" onclick="showInfo(event,'On: at each close while the bot is in long mode, a short that is in profit has its buy stop lowered to keep the share of the gain set below. Shorts that are losing keep their stop. In the 2016-2026 backtest: -4.5% a year against -5.9% without it, worst drop -45% against -52%; better in 6 of 9 years.')">i</button></div>
+          <div class="setting-desc">Move winning shorts' stops into profit when long mode starts</div>
+        </div>
+        <select class="setting-input" name="short_mirror.long_mode_lock">
+          <option value="true" {% if cfg.short_mirror.long_mode_lock in (true, "true", "True") %}selected{% endif %}>Enabled</option>
+          <option value="false" {% if cfg.short_mirror.long_mode_lock not in (true, "true", "True") %}selected{% endif %}>Disabled</option>
+        </select>
+        <div class="default-label">default<br><span class="default-val">On</span></div>
+      </div>
+      <div class="setting-row">
+        <div>
+          <div class="setting-label">Short Mirror: Gain to Keep % <button type="button" class="info-btn" onclick="showInfo(event,'How much of a winning short\'s gain the lowered stop keeps. 0 = the stop at the entry price (can no longer lose). In the backtest keeping more did better: 0% -4.9% a year, 50% -4.7%, 75% -4.5%.')">i</button></div>
+          <div class="setting-desc">Share of the gain the long-mode stop keeps</div>
+        </div>
+        <input type="number" class="setting-input" name="short_mirror.long_mode_lock_pct"
+               value="{{ cfg.short_mirror.long_mode_lock_pct }}" min="0" max="95" step="1">
+        <div class="default-label">default<br><span class="default-val">75%</span></div>
+      </div>
+      <div class="setting-row">
+        <div>
           <div class="setting-label">Long-Term Trend Period (days) <button type="button" class="info-btn" onclick="showInfo(event,'The long-term average both strategies use for up and down. 250 since 2026-12-01: in the 2016-2026 backtest 200 to 300 days were all close, 250-300 with the strict test had the smallest drawdowns, and 100 was clearly worst. It also sets the basic over/under-the-average test.')">i</button></div>
           <div class="setting-desc">Days in the long-term average</div>
         </div>
@@ -1830,6 +1850,8 @@ const DEFAULTS = {
   'volume_profile.value_area_pct': 70,
   'stress_dip.strict_trend': 'true',
   'short_mirror.strict_trend': 'true',
+  'short_mirror.long_mode_lock': 'true',
+  'short_mirror.long_mode_lock_pct': 75,
   'trend.period': 250,
   'trend.fast_period': 50,
   'trend.slope_sessions': 20,
