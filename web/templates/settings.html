@@ -734,12 +734,12 @@ input[type=time].setting-input { font-family: monospace; }
       </div>
       <div class="setting-row">
         <div>
-          <div class="setting-label">Long-Term Trend Period (days) <button type="button" class="info-btn" onclick="showInfo(event,'The long-term average both strategies use for up and down (200 is the common choice). It also sets the basic over/under-the-average test.')">i</button></div>
+          <div class="setting-label">Long-Term Trend Period (days) <button type="button" class="info-btn" onclick="showInfo(event,'The long-term average both strategies use for up and down. 250 since 2026-12-01: in the 2016-2026 backtest 200 to 300 days were all close, 250-300 with the strict test had the smallest drawdowns, and 100 was clearly worst. It also sets the basic over/under-the-average test.')">i</button></div>
           <div class="setting-desc">Days in the long-term average</div>
         </div>
         <input type="number" class="setting-input" name="trend.period"
                value="{{ cfg.trend.period }}" min="50" max="400" step="1">
-        <div class="default-label">default<br><span class="default-val">200</span></div>
+        <div class="default-label">default<br><span class="default-val">250</span></div>
       </div>
       <div class="setting-row">
         <div>
@@ -1830,7 +1830,7 @@ const DEFAULTS = {
   'volume_profile.value_area_pct': 70,
   'stress_dip.strict_trend': 'true',
   'short_mirror.strict_trend': 'true',
-  'trend.period': 200,
+  'trend.period': 250,
   'trend.fast_period': 50,
   'trend.slope_sessions': 20,
   'risk_management.trailing_stop_enabled': 'true',

@@ -5099,6 +5099,10 @@ function orderLabel(rb, side) {
   if (rb === 'move3') return side === 'long' ? 'Order: 3-day drop' : 'Order: 3-day rise';
   return 'Order: RSI(2)';
 }
+// The long-term trend's period, e.g. "250-day" (2026-12-01: it follows the Settings value, no longer a fixed 200).
+function trendLabel(d) {
+  return `${(d && d.trend_period) || 200}-day`;
+}
 // The exit, in a few words, for a card's meta line.
 function exitMeta(d, c, stopPct, side) {
   const sign = side === 'long' ? '−' : '+';
@@ -5125,13 +5129,13 @@ function renderDipGrid(d, waiting) {
   if (items.length === 0) {
     const why = !d.signal_date ? 'Signals haven’t been computed yet (they run after each close).'
       : !vixOk ? `VIX closed below ${d.vix_min} — the dip-buyer only buys in stressed markets.`
-      : 'No stock met the rules at the last close: above its 200-day average, 2-day RSI under ' + d.rsi2_max + ', $20M+ daily volume.';
+      : `No stock met the rules at the last close: above its ${trendLabel(d)} average, 2-day RSI under ${d.rsi2_max}, $20M+ daily volume.`;
     setStockGridHtml(`<div class="stock-col">${header}<div style="color:var(--text-muted);padding:20px;text-align:center;font-size:12px;">${q ? 'No match for that search.' : why}</div></div>`);
     return;
   }
   const card = c => {
     const stopPct = _dipStopPct(c, d);
-    const above200 = c.sma200 ? 100 * (c.close / c.sma200 - 1) : null;
+    const above200 = (c.trend_ma || c.sma200) ? 100 * (c.close / (c.trend_ma || c.sma200) - 1) : null;
     const chg = c.change_3d_pct;
     const st = _dipStatus(c, d, waiting);
     return `<button class="stock-btn" id="${btnId(c.ticker)}" onclick="clickDipCandidate('${c.ticker}')">
@@ -5154,7 +5158,7 @@ function renderDipGrid(d, waiting) {
           </span>
           <span class="btn-meta">Close $${(c.close || 0).toFixed(2)} · ${exitMeta(d, c, stopPct, 'long')}</span>
           <span class="btn-meta">${vpLine(c, 'long')}</span>
-          <span class="btn-meta-wrap">${[c.sector || '', above200 != null ? `${above200 >= 0 ? '+' : ''}${above200.toFixed(1)}% above 200-day` : '', c.dollar_volume ? `$${(c.dollar_volume / 1e6).toFixed(0)}M/day` : '', c.earnings_date ? `Earnings ${_dipDateLabel(c.earnings_date)}` : ''].filter(Boolean).join(' · ')}</span>
+          <span class="btn-meta-wrap">${[c.sector || '', above200 != null ? `${above200 >= 0 ? '+' : ''}${above200.toFixed(1)}% vs ${trendLabel(d)}` : '', c.dollar_volume ? `$${(c.dollar_volume / 1e6).toFixed(0)}M/day` : '', c.earnings_date ? `Earnings ${_dipDateLabel(c.earnings_date)}` : ''].filter(Boolean).join(' · ')}</span>
         </span>
         <span class="btn-side-col">
           <span class="btn-chart-box" id="rrspark-${c.ticker}"></span>
@@ -5228,13 +5232,13 @@ function renderShortGrid(sd, waiting) {
   if (items.length === 0) {
     const why = !sd.signal_date ? 'The short list hasn’t been computed yet (it runs after each close).'
       : !vixOk ? `VIX closed below ${sd.vix_min || 20} — the short mirror only shorts in stressed markets.`
-      : `No stock met the rules at the last close: below its 200-day average, 2-day RSI over ${sd.rsi2_min || 90}, $20M+ daily volume.`;
+      : `No stock met the rules at the last close: below its ${trendLabel(sd)} average, 2-day RSI over ${sd.rsi2_min || 90}, $20M+ daily volume.`;
     setStockGridHtml(`<div class="stock-col">${header}<div style="color:var(--text-muted);padding:20px;text-align:center;font-size:12px;">${q ? 'No match for that search.' : why}</div></div>`);
     return;
   }
   const card = c => {
     const stopPct = _shortStopPct(c, sd);
-    const vs200 = c.sma200 ? 100 * (c.close / c.sma200 - 1) : null;
+    const vs200 = (c.trend_ma || c.sma200) ? 100 * (c.close / (c.trend_ma || c.sma200) - 1) : null;
     const chg = c.change_3d_pct;
     const st = _shortStatus(c, sd, waiting);
     const exd = c.ex_dividend_date && c.ex_dividend_date >= new Date().toISOString().slice(0, 10) ? c.ex_dividend_date : '';
@@ -5258,7 +5262,7 @@ function renderShortGrid(sd, waiting) {
           </span>
           <span class="btn-meta">${c.held ? 'Shorted' : 'Close'} $${(c.close || 0).toFixed(2)} · ${exitMeta(sd, c, stopPct, 'short')}</span>
           <span class="btn-meta">${vpLine(c, 'short')}</span>
-          <span class="btn-meta-wrap">${[c.sector || '', vs200 != null ? `${vs200.toFixed(1)}% vs 200-day` : '', c.dollar_volume ? `$${(c.dollar_volume / 1e6).toFixed(0)}M/day` : '', c.earnings_date ? `Earnings ${_dipDateLabel(c.earnings_date)}` : '', exd ? `Ex-div ${_dipDateLabel(exd)}` : ''].filter(Boolean).join(' · ')}</span>
+          <span class="btn-meta-wrap">${[c.sector || '', vs200 != null ? `${vs200.toFixed(1)}% vs ${trendLabel(sd)}` : '', c.dollar_volume ? `$${(c.dollar_volume / 1e6).toFixed(0)}M/day` : '', c.earnings_date ? `Earnings ${_dipDateLabel(c.earnings_date)}` : '', exd ? `Ex-div ${_dipDateLabel(exd)}` : ''].filter(Boolean).join(' · ')}</span>
         </span>
         <span class="btn-side-col">
           <span class="btn-chart-box" id="rrspark-${c.ticker}"></span>
@@ -5361,7 +5365,7 @@ async function clickShortCandidate(ticker) {
   document.getElementById('ddModalBizSummary').innerHTML = '';
   const stopPct = _shortStopPct(c, sd);
   const stopPx = b ? Number(b.stop) : c.close * (1 + stopPct / 100);
-  const vs200 = c.sma200 ? 100 * (c.close / c.sma200 - 1) : null;
+  const vs200 = (c.trend_ma || c.sma200) ? 100 * (c.close / (c.trend_ma || c.sma200) - 1) : null;
   const st = _shortStatus(c, sd, !_shortModeOn());
   const chip = (label, val, color) => `<span style="background:var(--bg-card);border:1px solid ${color || 'var(--border)'};${color ? 'color:' + color + ';' : ''}padding:4px 10px;border-radius:6px;font-size:12px;">${label} <strong>${val}</strong></span>`;
   body.innerHTML = `
@@ -5383,7 +5387,7 @@ async function clickShortCandidate(ticker) {
       ${chip('RSI(2)', (c.rsi2 ?? 0).toFixed(1))}
       ${chip('3-day', c.change_3d_pct != null ? (c.change_3d_pct >= 0 ? '+' : '') + c.change_3d_pct.toFixed(1) + '%' : '—')}
       ${chip((c.held ? 'Shorted ' : 'Close ') + _dipDateLabel(c.date), '$' + (c.close || 0).toFixed(2))}
-      ${chip('vs 200-day', vs200 != null ? vs200.toFixed(1) + '%' : '—')}
+      ${chip('vs ' + trendLabel(sd), vs200 != null ? vs200.toFixed(1) + '%' : '—')}
       ${chip('VIX', sd.vix_close != null ? sd.vix_close.toFixed(2) : '—')}
       ${c.poc != null ? chip('POC', '$' + c.poc.toFixed(2) + ' (' + vpLine(c, 'short') + ')') : ''}
       ${c.val != null ? chip('Value area', '$' + c.val.toFixed(2) + '–$' + c.vah.toFixed(2)) : ''}
@@ -5392,7 +5396,7 @@ async function clickShortCandidate(ticker) {
     </div>
     <div style="background:var(--bg-card);border:1px solid var(--border);border-radius:8px;padding:12px;margin-bottom:10px;">
       <div style="font-size:10px;font-weight:700;color:var(--text-muted);text-transform:uppercase;letter-spacing:.05em;margin-bottom:6px;">Why it's on the list</div>
-      <div style="font-size:13px;color:var(--text-primary);line-height:1.5;">It closed below its 200-day average (a long-term downtrend) after a sharp 2–3 day bounce (2-day RSI over ${sd.rsi2_min || 90}), on a day VIX closed at ${sd.vix_min || 20} or higher. In short mode the short mirror sells it short at the next open after Claude checks for red flags (a buyout, a squeeze setup, good news behind the bounce); stocks hard to borrow, with earnings within 2 days or an ex-dividend date within 14 days are skipped. ${sd.exit_mode === 'average'
+      <div style="font-size:13px;color:var(--text-primary);line-height:1.5;">It closed below its ${trendLabel(sd)} average (a long-term downtrend) after a sharp 2–3 day bounce (2-day RSI over ${sd.rsi2_min || 90}), on a day VIX closed at ${sd.vix_min || 20} or higher. In short mode the short mirror sells it short at the next open after Claude checks for red flags (a buyout, a squeeze setup, good news behind the bounce); stocks hard to borrow, with earnings within 2 days or an ex-dividend date within 14 days are skipped. ${sd.exit_mode === 'average'
         ? `It covers on the first close under the 5-day average or after ${sd.max_hold_sessions || 10} trading days.`
         : `Then a stepped trailing buy stop, the dip-buyer's mirrored, rides the drop: it starts at this stock's own stop (+${stopPct.toFixed(1)}%) once the price trades under the short, narrows to ${sd.trail_final_pct ?? 0.5}% over the low at −${sd.trail_t3_pct ?? 8.4}%, and is lowered each evening, never raised. It covers at the close of day ${sd.max_hold_sessions || 20} if the trail hasn't.`} The buy stop is 3×ATR above the short price, kept between ${sd.stop_min_pct || 3}% and ${sd.stop_max_pct || 15}%.</div>
     </div>`;
@@ -5431,7 +5435,7 @@ async function clickDipCandidate(ticker) {
   document.getElementById('ddModalTicker').textContent = `📉 ${ticker}${name ? ' — ' + name : ''} · Dip-buyer`;
   document.getElementById('ddModalBizSummary').innerHTML = '';
   const stopPct = _dipStopPct(c, d);
-  const above200 = c.sma200 ? 100 * (c.close / c.sma200 - 1) : null;
+  const above200 = (c.trend_ma || c.sma200) ? 100 * (c.close / (c.trend_ma || c.sma200) - 1) : null;
   const st = _dipStatus(c, d);
   const chip = (label, val, color) => `<span style="background:var(--bg-card);border:1px solid ${color || 'var(--border)'};${color ? 'color:' + color + ';' : ''}padding:4px 10px;border-radius:6px;font-size:12px;">${label} <strong>${val}</strong></span>`;
   body.innerHTML = `
@@ -5454,7 +5458,7 @@ async function clickDipCandidate(ticker) {
       ${chip('3-day', c.change_3d_pct != null ? (c.change_3d_pct >= 0 ? '+' : '') + c.change_3d_pct.toFixed(1) + '%' : '—')}
       ${chip('Close ' + _dipDateLabel(c.date), '$' + (c.close || 0).toFixed(2))}
       ${d.exit_mode === 'average' ? chip('5-day avg', '$' + (c.sma5 || 0).toFixed(2)) : ''}
-      ${chip('vs 200-day', above200 != null ? (above200 >= 0 ? '+' : '') + above200.toFixed(1) + '%' : '—')}
+      ${chip('vs ' + trendLabel(d), above200 != null ? (above200 >= 0 ? '+' : '') + above200.toFixed(1) + '%' : '—')}
       ${chip('VIX', d.vix_close != null ? d.vix_close.toFixed(2) : '—')}
       ${c.poc != null ? chip('POC', '$' + c.poc.toFixed(2) + ' (' + vpLine(c, 'long') + ')') : ''}
       ${c.val != null ? chip('Value area', '$' + c.val.toFixed(2) + '–$' + c.vah.toFixed(2)) : ''}
@@ -5462,7 +5466,7 @@ async function clickDipCandidate(ticker) {
     </div>
     <div style="background:var(--bg-card);border:1px solid var(--border);border-radius:8px;padding:12px;margin-bottom:10px;">
       <div style="font-size:10px;font-weight:700;color:var(--text-muted);text-transform:uppercase;letter-spacing:.05em;margin-bottom:6px;">Why it's on the list</div>
-      <div style="font-size:13px;color:var(--text-primary);line-height:1.5;">It closed above its 200-day average (a long-term uptrend) after a sharp 2–3 day drop (2-day RSI under ${d.rsi2_max}), on a day VIX closed at ${d.vix_min} or higher. The dip-buyer buys at the next open after Claude checks for red flags (earnings, a pending deal, an investigation, bad company news). ${d.exit_mode === 'average'
+      <div style="font-size:13px;color:var(--text-primary);line-height:1.5;">It closed above its ${trendLabel(d)} average (a long-term uptrend) after a sharp 2–3 day drop (2-day RSI under ${d.rsi2_max}), on a day VIX closed at ${d.vix_min} or higher. The dip-buyer buys at the next open after Claude checks for red flags (earnings, a pending deal, an investigation, bad company news). ${d.exit_mode === 'average'
         ? `It sells on the first close above the 5-day average or after ${d.max_hold_sessions || 10} trading days.`
         : `Then a stepped trailing stop lets the winner run: it starts at this stock's own stop (−${stopPct.toFixed(1)}%) once the price trades over the buy, narrows to ${d.trail_final_pct ?? 0.5}% under the high at +${d.trail_t3_pct ?? 8.4}%, and is raised each evening, never lowered. It sells at the close of day ${d.max_hold_sessions || 20} if the trail hasn't.`} The stop is 3×ATR below the buy price, kept between ${d.stop_min_pct}% and ${d.stop_max_pct}%.</div>
     </div>`;

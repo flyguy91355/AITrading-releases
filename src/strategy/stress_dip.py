@@ -93,7 +93,9 @@ STRESS_DIP_DEFAULTS = {
 # The long-term trend's numbers (config section "trend"), shared by the dip-buyer and the short mirror. period also
 # drives the basic close-over/under-the-average test. 200 / 50 / 20 is the common practice; the owner wants the
 # period backtested for its sweet spot.
-TREND_DEFAULTS = {"period": 200, "fast_period": 50, "slope_sessions": 20}
+# 250 since 2026-12-01 (owner: "adjust to 250 day"; docs/research/2026-12-01-trend-period/: 200-300 all close,
+# 250-300 with the strict test had the smallest drawdowns, 100 was clearly worst).
+TREND_DEFAULTS = {"period": 250, "fast_period": 50, "slope_sessions": 20}
 _TREND_RANGES = {"period": (50, 400), "fast_period": (5, 200), "slope_sessions": (5, 60)}
 
 RANK_BY_CHOICES = ("rsi2", "volume_profile", "move3")
@@ -156,6 +158,12 @@ def trend_cfg(raw: dict | None) -> TrendConfig:
     if out["fast_period"] >= out["period"]:
         out["fast_period"] = min(TREND_DEFAULTS["fast_period"], max(5, out["period"] // 4))
     return TrendConfig(period=out["period"], fast_period=out["fast_period"], slope_sessions=out["slope_sessions"])
+
+
+def history_months(tc: TrendConfig) -> int:
+    """Months of daily bars the evening refresh downloads: enough for the trend period plus its slope window (about
+    20 trading days a month, with a month of room for holidays), and never less than the original 14."""
+    return max(14, math.ceil((tc.period + tc.slope_sessions + 20) / 20) + 1)
 
 
 def _coerce_trend(key: str, v) -> int:
@@ -328,6 +336,7 @@ class TickerSnapshot:
     trend_ma: float | None = None               # the long-term average (TrendConfig.period) at this close
     trend_ma_then: float | None = None          # the same average slope_sessions earlier (None: not enough history)
     trend_fast: float | None = None             # the fast average (TrendConfig.fast_period)
+    trend_period: int | None = None             # the period trend_ma was computed with (TrendConfig.period)
 
     @property
     def atr_pct(self) -> float | None:
@@ -363,6 +372,7 @@ def snapshot_from_bars(ticker: str, rows: list[dict], vp_cfg: "vprof.VpConfig | 
         change_3d_pct=(100.0 * (c / closes[-4] - 1)) if len(closes) >= 4 and closes[-4] else None,
         vp=vprof.profile(clean, c, atr, vp_cfg) if vp_cfg is not None else None,
         trend_ma=sma(closes, tc.period), trend_ma_then=sma(then, tc.period), trend_fast=sma(closes, tc.fast_period),
+        trend_period=tc.period,
     )
 
 
@@ -660,10 +670,19 @@ def exit_window_open(sessions: list[dict], day: str, now_hhmm: str, cfg: StressD
 
 # ---------------------------------------------------------------- Claude veto
 
+def trend_avg(snap: TickerSnapshot) -> tuple[int, float | None]:
+    """(period, average) of the long-term trend the snapshot was judged on: trend_ma at trend_period, or the 200-day
+    average when the snapshot has none (an old cached snapshot)."""
+    if _finite(snap.trend_ma) and snap.trend_period:
+        return int(snap.trend_period), float(snap.trend_ma)
+    return 200, (float(snap.sma200) if _finite(snap.sma200) else None)
+
+
 def build_veto_prompt(*, today: str, ticker: str, company: str, price: float,
                       snap: TickerSnapshot, vix_close: float, stop_pct: float,
                       earnings_date: str, headlines: list[str], max_hold: int) -> str:
-    above200 = 100.0 * (snap.close / snap.sma200 - 1) if snap.sma200 else float("nan")
+    per, ma = trend_avg(snap)
+    vs_trend = 100.0 * (snap.close / ma - 1) if ma else float("nan")
     news = "\n".join(f"- {h}" for h in headlines[:12]) or "- (no headlines found)"
     chg = f"{snap.change_3d_pct:+.1f}%" if snap.change_3d_pct is not None else "n/a"
     return f"""You are the risk check for a short-term mean-reversion trading strategy.
@@ -671,7 +690,7 @@ def build_veto_prompt(*, today: str, ticker: str, company: str, price: float,
 TODAY'S DATE: {today}
 
 THE STRATEGY (fixed rules, not yours to change): it buys liquid US stocks that are in a
-long-term uptrend (above their 200-day average) right after a sharp 2-3 day drop, only while
+long-term uptrend (above their {per}-day average) right after a sharp 2-3 day drop, only while
 the market is stressed (VIX 20 or higher). It sells on the first close back above the 5-day
 average, or after {max_hold} trading days at most, with a hard stop about {stop_pct:.1f}% below
 the buy price. Historically about 70% of these trades bounce within a few days.
@@ -688,7 +707,7 @@ flag, allow the trade.
 
 STOCK: {ticker} - {company}
 PRICE NOW: ${price:.2f}  (last close ${snap.close:.2f}, 3-day change {chg}, 2-day RSI {snap.rsi2:.1f})
-TREND: {above200:+.1f}% above its 200-day average
+TREND: {vs_trend:+.1f}% above its {per}-day average
 VIX (last close): {vix_close:.2f}
 NEXT EARNINGS DATE: {earnings_date or "unknown"}
 RECENT HEADLINES (newest first):

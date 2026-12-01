@@ -1613,7 +1613,8 @@ def _sd_compute_signals(tickers: list[str], session_date: str, vp_cfg: "vprof.Vp
     carries its volume profile (2026-11-28 pick order) -- from the same bars, no new download."""
     snaps: dict = {}
     vix_close = None
-    for t, rows in _sd_download_rows(list(tickers) + ["^VIX"], "14mo"):
+    # 2026-12-01: long enough for the trend period + its slope window (14 months at the old 200 days)
+    for t, rows in _sd_download_rows(list(tickers) + ["^VIX"], f"{sdip.history_months(trend_cfg or sdip.trend_cfg(None))}mo"):
         rows = [r for r in rows if r["date"] <= session_date]
         if not rows or rows[-1]["date"] != session_date:
             continue
@@ -7236,6 +7237,7 @@ class DashboardState:
             "short_liability": round(self.portfolio.short_liability or 0.0, 2),
             # pick order + tightening trail (2026-11-28)
             "rank_by": st.get("rank_by") or cfg.rank_by, "rank_by_setting": cfg.rank_by,
+            "trend_period": st.get("trend_period") or self._trend_cfg().period,
             "profiles": st.get("profiles") or {},
             "tighten_start_pct": cfg.tighten_start_pct, "tighten_every_pct": cfg.tighten_every_pct,
             "tighten_by_pct": cfg.tighten_by_pct, "tighten_floor_pct": cfg.tighten_floor_pct,
@@ -7318,7 +7320,7 @@ class DashboardState:
             cands = []
             for c in ranked[:50]:
                 d = {k: getattr(c, k) for k in ("ticker", "date", "close", "sma5", "sma200", "rsi2", "atr",
-                                                 "dollar_volume", "last4_closes", "change_3d_pct")}
+                                                 "dollar_volume", "last4_closes", "change_3d_pct", "trend_ma")}
                 d["atr_pct"] = c.atr_pct
                 d.update(_vp_card_fields(c.vp))
                 f = facts.get(c.ticker) or {}
@@ -7337,7 +7339,7 @@ class DashboardState:
                 "signal_date": session_date, "vix_close": vix_close,
                 "computed_at": datetime.now().isoformat(timespec="seconds"),
                 "universe": len(tickers), "with_data": len(snaps), "candidates": cands,
-                "rank_by": cfg.rank_by,
+                "rank_by": cfg.rank_by, "trend_period": self._trend_cfg().period,
                 # held shorts' profiles, for the cards of shorts no longer on the list and the
                 # Quant chart lines (2026-11-28)
                 "profiles": {t: vprof.as_dict(snaps[t].vp) for t in self._short_book
@@ -8075,6 +8077,7 @@ class DashboardState:
             "on_deck_pipeline_enabled": self._on_deck_pipeline_enabled(),
             # pick order + tightening trail (2026-11-28)
             "rank_by": st.get("rank_by") or cfg.rank_by, "rank_by_setting": cfg.rank_by,
+            "trend_period": st.get("trend_period") or self._trend_cfg().period,
             "profiles": st.get("profiles") or {},
             "tighten_start_pct": cfg.tighten_start_pct, "tighten_every_pct": cfg.tighten_every_pct,
             "tighten_by_pct": cfg.tighten_by_pct, "tighten_floor_pct": cfg.tighten_floor_pct,
@@ -8168,7 +8171,7 @@ class DashboardState:
             cands = []
             for c in ranked[:50]:
                 d = {k: getattr(c, k) for k in ("ticker", "date", "close", "sma5", "sma200", "rsi2", "atr",
-                                                 "dollar_volume", "last4_closes", "change_3d_pct")}
+                                                 "dollar_volume", "last4_closes", "change_3d_pct", "trend_ma")}
                 d["atr_pct"] = c.atr_pct
                 d.update(_vp_card_fields(c.vp))
                 f = facts.get(c.ticker) or {}
@@ -8180,7 +8183,7 @@ class DashboardState:
                 "signal_date": session_date, "vix_close": vix_close,
                 "computed_at": datetime.now().isoformat(timespec="seconds"),
                 "universe": len(tickers), "with_data": len(snaps), "candidates": cands,
-                "rank_by": cfg.rank_by,
+                "rank_by": cfg.rank_by, "trend_period": self._trend_cfg().period,
                 # held dip positions' profiles, for the Quant chart lines (2026-11-28)
                 "profiles": {t: vprof.as_dict(snaps[t].vp) for t in self._stress_dip_book
                              if t in snaps and snaps[t].vp is not None},

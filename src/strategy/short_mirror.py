@@ -341,7 +341,8 @@ def build_short_veto_prompt(*, today: str, ticker: str, company: str, price: flo
                             snap: TickerSnapshot, vix_close: float, stop_pct: float,
                             earnings_date: str, ex_dividend_date: str, headlines: list[str],
                             max_hold: int) -> str:
-    below200 = 100.0 * (snap.close / snap.sma200 - 1) if snap.sma200 else float("nan")
+    per, ma = sdip.trend_avg(snap)
+    vs_trend = 100.0 * (snap.close / ma - 1) if ma else float("nan")
     news = "\n".join(f"- {h}" for h in headlines[:12]) or "- (no headlines found)"
     chg = f"{snap.change_3d_pct:+.1f}%" if snap.change_3d_pct is not None else "n/a"
     return f"""You are the risk check for a short-term mean-reversion SHORT-SELLING strategy.
@@ -349,7 +350,7 @@ def build_short_veto_prompt(*, today: str, ticker: str, company: str, price: flo
 TODAY'S DATE: {today}
 
 THE STRATEGY (fixed rules, not yours to change): it sells short liquid US stocks that are in a
-long-term downtrend (below their 200-day average) right after a sharp 2-3 day bounce, only while
+long-term downtrend (below their {per}-day average) right after a sharp 2-3 day bounce, only while
 the market is weak and stressed (S&P 500 below its 50-day average and VIX 20 or higher). It covers
 on the first close back under the 5-day average, or after {max_hold} trading days at most, with a
 hard buy stop about {stop_pct:.1f}% above the short price.
@@ -367,7 +368,7 @@ allow the trade.
 
 STOCK: {ticker} - {company}
 PRICE NOW: ${price:.2f}  (last close ${snap.close:.2f}, 3-day change {chg}, 2-day RSI {snap.rsi2:.1f})
-TREND: {below200:+.1f}% vs its 200-day average
+TREND: {vs_trend:+.1f}% vs its {per}-day average
 VIX (last close): {vix_close:.2f}
 NEXT EARNINGS DATE: {earnings_date or "unknown"}
 EX-DIVIDEND DATE: {ex_dividend_date or "none found"}
