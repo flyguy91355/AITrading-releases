@@ -7573,7 +7573,8 @@ class DashboardState:
             order = await broker.submit_order(_BrokerOrder(
                 ticker=t, side=_OrderSide.SELL, order_type=_OrderType.MARKET, quantity=qty,
                 client_order_id=f"short-open-{t}-{_uuid.uuid4().hex[:8]}"))
-            final = await self._short_wait_terminal(order.broker_order_id, 30)
+            # 2026-12-01: cfg.fill_wait_seconds (90) -- 30 s wasn't enough for Alpaca paper near the open
+            final = await self._short_wait_terminal(order.broker_order_id, cfg.fill_wait_seconds)
             if final is not None and final.status not in (OrderStatus.FILLED, OrderStatus.CANCELLED,
                                                           OrderStatus.REJECTED, OrderStatus.EXPIRED):
                 await broker.cancel_order(order.broker_order_id)

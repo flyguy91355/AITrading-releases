@@ -53,7 +53,10 @@ SHORT_MIRROR_DEFAULTS = {
     "trail_t1_pct": 4.7,
     "trail_t2_pct": 6.6,
     "trail_t3_pct": 8.4,
-    "entry_delay_minutes": 1,
+    "entry_delay_minutes": 5,        # 2026-12-01 (owner: "Yes, fix it"): was 1. Every market short sent
+                                      # 9:31-9:35 on 11-27 and 11-30 came back cancelled (Alpaca paper hadn't
+                                      # filled it in the 30 s wait); the ones sent from 9:36 on filled.
+    "fill_wait_seconds": 90,          # how long a market short may take to fill before it is cancelled (was 30)
     "entry_window_minutes": 60,
     "exit_minutes_before_close": 10,
     "drawdown_halt_pct": 20.0,
@@ -102,6 +105,7 @@ class ShortMirrorConfig:
     max_per_sector: int
     ex_dividend_block_days: int
     earnings_block_days: int
+    fill_wait_seconds: float
     rank_by: str
     tighten_start_pct: float
     tighten_every_pct: float
@@ -141,6 +145,7 @@ def short_mirror_cfg(raw: dict | None) -> ShortMirrorConfig:
         max_per_sector=int(merged["max_per_sector"]),
         ex_dividend_block_days=int(merged["ex_dividend_block_days"]),
         earnings_block_days=int(merged["earnings_block_days"]),
+        fill_wait_seconds=float(merged["fill_wait_seconds"]),
         rank_by=sdip._rank_by(merged["rank_by"]),
         tighten_start_pct=float(merged["tighten_start_pct"]),
         tighten_every_pct=float(merged["tighten_every_pct"]),
