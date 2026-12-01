@@ -77,6 +77,9 @@ SHORT_MIRROR_DEFAULTS = {
     "tighten_by_pct": 0.2,
     "tighten_floor_pct": 2.0,
     "tighten_min_move_pct": 0.2,
+    # Strict long-term trend (2026-12-01): only clean downtrends -- close under the long-term average, that average
+    # falling, the fast average under it (sdip.trend_ok). The trend numbers are shared (config section "trend").
+    "strict_trend": True,
 }
 
 
@@ -112,6 +115,7 @@ class ShortMirrorConfig:
     tighten_by_pct: float
     tighten_floor_pct: float
     tighten_min_move_pct: float
+    strict_trend: bool
 
 
 def short_mirror_cfg(raw: dict | None) -> ShortMirrorConfig:
@@ -152,6 +156,7 @@ def short_mirror_cfg(raw: dict | None) -> ShortMirrorConfig:
         tighten_by_pct=float(merged["tighten_by_pct"]),
         tighten_floor_pct=float(merged["tighten_floor_pct"]),
         tighten_min_move_pct=float(merged["tighten_min_move_pct"]),
+        strict_trend=_as_bool(merged["strict_trend"]),
     )
 
 
@@ -163,7 +168,7 @@ def qualifies_short(s: TickerSnapshot, vix_close: float | None, cfg: ShortMirror
         return False
     return (s.close >= cfg.min_price
             and s.dollar_volume >= cfg.min_dollar_volume
-            and s.close < s.sma200
+            and sdip.trend_ok(s, "short", cfg.strict_trend)
             and s.rsi2 > cfg.rsi2_min)
 
 

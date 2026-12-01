@@ -84,7 +84,17 @@ STRESS_DIP_DEFAULTS = {
     "tighten_by_pct": 0.2,
     "tighten_floor_pct": 2.0,
     "tighten_min_move_pct": 0.2,
+    # Strict long-term trend (2026-12-01, owner: "yes build it, and i want it turned on"): a stock qualifies only in
+    # a clean uptrend -- close over its long-term average (TREND_DEFAULTS.period), that average rising over the last
+    # slope_sessions, and the fast average over it. Off = the original close-over-the-average test only.
+    "strict_trend": True,
 }
+
+# The long-term trend's numbers (config section "trend"), shared by the dip-buyer and the short mirror. period also
+# drives the basic close-over/under-the-average test. 200 / 50 / 20 is the common practice; the owner wants the
+# period backtested for its sweet spot.
+TREND_DEFAULTS = {"period": 200, "fast_period": 50, "slope_sessions": 20}
+_TREND_RANGES = {"period": (50, 400), "fast_period": (5, 200), "slope_sessions": (5, 60)}
 
 RANK_BY_CHOICES = ("rsi2", "volume_profile", "move3")
 EXIT_MODES = ("trail", "average", "tighten")
@@ -121,6 +131,51 @@ class StressDipConfig:
     tighten_by_pct: float
     tighten_floor_pct: float
     tighten_min_move_pct: float
+    strict_trend: bool
+
+
+@dataclass(frozen=True)
+class TrendConfig:
+    period: int
+    fast_period: int
+    slope_sessions: int
+
+
+def trend_cfg(raw: dict | None) -> TrendConfig:
+    """config['trend'] over TREND_DEFAULTS; an unparsable or out-of-range number falls back to its default, and the
+    fast average always stays shorter than the period."""
+    out = {}
+    for k, default in TREND_DEFAULTS.items():
+        lo, hi = _TREND_RANGES[k]
+        try:
+            x = int(float((raw or {}).get(k)))
+            ok = lo <= x <= hi
+        except (TypeError, ValueError):
+            ok = False
+        out[k] = x if ok else default
+    if out["fast_period"] >= out["period"]:
+        out["fast_period"] = min(TREND_DEFAULTS["fast_period"], max(5, out["period"] // 4))
+    return TrendConfig(period=out["period"], fast_period=out["fast_period"], slope_sessions=out["slope_sessions"])
+
+
+def _coerce_trend(key: str, v) -> int:
+    x = float(str(v).strip())
+    lo, hi = _TREND_RANGES[key]
+    if not math.isfinite(x) or x != int(x) or not lo <= x <= hi:
+        raise ValueError(f"trend {key} must be a whole number from {lo} to {hi}, got {v!r}")
+    return int(x)
+
+
+def coerce_trend_period(v) -> int:
+    return _coerce_trend("period", v)
+
+
+def coerce_trend_fast(v) -> int:
+    return _coerce_trend("fast_period", v)
+
+
+def coerce_trend_slope(v) -> int:
+    return _coerce_trend("slope_sessions", v)
 
 
 def stress_dip_cfg(raw: dict | None) -> StressDipConfig:
@@ -157,6 +212,7 @@ def stress_dip_cfg(raw: dict | None) -> StressDipConfig:
         tighten_by_pct=float(merged["tighten_by_pct"]),
         tighten_floor_pct=float(merged["tighten_floor_pct"]),
         tighten_min_move_pct=float(merged["tighten_min_move_pct"]),
+        strict_trend=_as_bool(merged["strict_trend"]),
     )
 
 
@@ -269,6 +325,9 @@ class TickerSnapshot:
     last4_closes: list[float] = field(default_factory=list)
     change_3d_pct: float | None = None
     vp: "vprof.VolumeProfile | None" = None     # the 63-session volume profile (pick order)
+    trend_ma: float | None = None               # the long-term average (TrendConfig.period) at this close
+    trend_ma_then: float | None = None          # the same average slope_sessions earlier (None: not enough history)
+    trend_fast: float | None = None             # the fast average (TrendConfig.fast_period)
 
     @property
     def atr_pct(self) -> float | None:
@@ -277,8 +336,8 @@ class TickerSnapshot:
         return 100.0 * self.atr / self.close
 
 
-def snapshot_from_bars(ticker: str, rows: list[dict],
-                       vp_cfg: "vprof.VpConfig | None" = None) -> TickerSnapshot | None:
+def snapshot_from_bars(ticker: str, rows: list[dict], vp_cfg: "vprof.VpConfig | None" = None,
+                       trend: "TrendConfig | None" = None) -> TickerSnapshot | None:
     """rows: completed daily bars, oldest first, each {date, open, high, low, close, volume}.
     Rows with a non-finite OHLC are dropped first. Returns None when there isn't enough
     clean history to judge (fewer than 200 closes). With vp_cfg, also the volume profile of
@@ -294,6 +353,8 @@ def snapshot_from_bars(ticker: str, rows: list[dict],
     dv = sum(dv_window) / len(dv_window) if len(dv_window) >= 45 else None
     c = closes[-1]
     atr = atr_wilder(highs, lows, closes, 14)
+    tc = trend or trend_cfg(None)
+    then = closes[:-tc.slope_sessions] if tc.slope_sessions > 0 else closes
     return TickerSnapshot(
         ticker=ticker, date=str(clean[-1]["date"])[:10], close=c,
         sma5=sma(closes, 5), sma200=sma(closes, 200), rsi2=rsi_wilder(closes, 2),
@@ -301,6 +362,7 @@ def snapshot_from_bars(ticker: str, rows: list[dict],
         last4_closes=closes[-4:],
         change_3d_pct=(100.0 * (c / closes[-4] - 1)) if len(closes) >= 4 and closes[-4] else None,
         vp=vprof.profile(clean, c, atr, vp_cfg) if vp_cfg is not None else None,
+        trend_ma=sma(closes, tc.period), trend_ma_then=sma(then, tc.period), trend_fast=sma(closes, tc.fast_period),
     )
 
 
@@ -323,8 +385,27 @@ def qualifies(s: TickerSnapshot, vix_close: float | None, cfg: StressDipConfig) 
         return False
     return (s.close >= cfg.min_price
             and s.dollar_volume >= cfg.min_dollar_volume
-            and s.close > s.sma200
+            and trend_ok(s, "long", cfg.strict_trend)
             and s.rsi2 < cfg.rsi2_max)
+
+
+def trend_ok(s: TickerSnapshot, side: str, strict: bool) -> bool:
+    """The long-term trend test. Basic: the close is over (long) / under (short) the long-term average (trend_ma,
+    or sma200 when that's missing). Strict (2026-12-01) adds: the average itself rising (falling) over the slope
+    window, and the fast average over (under) it. Strict fails closed when the history is too short to tell."""
+    base = s.trend_ma if _finite(s.trend_ma) else s.sma200
+    if not (_finite(s.close) and _finite(base)):
+        return False
+    long = side == "long"
+    if not (s.close > base if long else s.close < base):
+        return False
+    if not strict:
+        return True
+    if not (_finite(s.trend_ma) and _finite(s.trend_ma_then) and _finite(s.trend_fast)):
+        return False
+    if long:
+        return s.trend_ma > s.trend_ma_then and s.trend_fast > s.trend_ma
+    return s.trend_ma < s.trend_ma_then and s.trend_fast < s.trend_ma
 
 
 def rank_candidates(snaps: dict[str, TickerSnapshot], vix_close: float | None,

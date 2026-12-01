@@ -712,6 +712,55 @@ input[type=time].setting-input { font-family: monospace; }
       </div>
       <div class="setting-row">
         <div>
+          <div class="setting-label">Dip-Buyer: Strict Long-Term Trend <button type="button" class="info-btn" onclick="showInfo(event,'On: a stock qualifies only in a clean long-term uptrend: its close is over the long-term average, that average is rising (compared with Rising/Falling Over sessions ago), and the short average is over it. Off: only the close-over-the-average test. Added 2026-12-01 after stocks in long-term downtrends showed up on the dip list.')">i</button></div>
+          <div class="setting-desc">Only buy dips in clean long-term uptrends</div>
+        </div>
+        <select class="setting-input" name="stress_dip.strict_trend">
+          <option value="true" {% if cfg.stress_dip.strict_trend in (true, "true", "True") %}selected{% endif %}>Enabled</option>
+          <option value="false" {% if cfg.stress_dip.strict_trend not in (true, "true", "True") %}selected{% endif %}>Disabled</option>
+        </select>
+        <div class="default-label">default<br><span class="default-val">On</span></div>
+      </div>
+      <div class="setting-row">
+        <div>
+          <div class="setting-label">Short Mirror: Strict Long-Term Trend <button type="button" class="info-btn" onclick="showInfo(event,'On: a stock qualifies only in a clean long-term downtrend: its close is under the long-term average, that average is falling, and the short average is under it. Off: only the close-under-the-average test. On 2026-11-30, 20 of 50 short candidates were long-term uptrends that had just dipped under their 200-day.')">i</button></div>
+          <div class="setting-desc">Only short bounces in clean long-term downtrends</div>
+        </div>
+        <select class="setting-input" name="short_mirror.strict_trend">
+          <option value="true" {% if cfg.short_mirror.strict_trend in (true, "true", "True") %}selected{% endif %}>Enabled</option>
+          <option value="false" {% if cfg.short_mirror.strict_trend not in (true, "true", "True") %}selected{% endif %}>Disabled</option>
+        </select>
+        <div class="default-label">default<br><span class="default-val">On</span></div>
+      </div>
+      <div class="setting-row">
+        <div>
+          <div class="setting-label">Long-Term Trend Period (days) <button type="button" class="info-btn" onclick="showInfo(event,'The long-term average both strategies use for up and down (200 is the common choice). It also sets the basic over/under-the-average test.')">i</button></div>
+          <div class="setting-desc">Days in the long-term average</div>
+        </div>
+        <input type="number" class="setting-input" name="trend.period"
+               value="{{ cfg.trend.period }}" min="50" max="400" step="1">
+        <div class="default-label">default<br><span class="default-val">200</span></div>
+      </div>
+      <div class="setting-row">
+        <div>
+          <div class="setting-label">Short Average (days) <button type="button" class="info-btn" onclick="showInfo(event,'The faster average that must be over (uptrend) or under (downtrend) the long-term one. 50 is common (the golden / death cross).')">i</button></div>
+          <div class="setting-desc">Days in the short average</div>
+        </div>
+        <input type="number" class="setting-input" name="trend.fast_period"
+               value="{{ cfg.trend.fast_period }}" min="5" max="200" step="1">
+        <div class="default-label">default<br><span class="default-val">50</span></div>
+      </div>
+      <div class="setting-row">
+        <div>
+          <div class="setting-label">Rising/Falling Over (sessions) <button type="button" class="info-btn" onclick="showInfo(event,'How far back the long-term average is compared to decide if it is rising or falling. 20 sessions is about a month.')">i</button></div>
+          <div class="setting-desc">Sessions to judge the long-term average&#39;s direction</div>
+        </div>
+        <input type="number" class="setting-input" name="trend.slope_sessions"
+               value="{{ cfg.trend.slope_sessions }}" min="5" max="60" step="1">
+        <div class="default-label">default<br><span class="default-val">20</span></div>
+      </div>
+      <div class="setting-row">
+        <div>
           <div class="setting-label">Dip-Buyer: Trail Start % <button type="button" class="info-btn" onclick="showInfo(event,'Where the tightening trail starts, as a % from the best price. 0 = each position\'s own stop % (3 x ATR, kept 3-15%).')">i</button></div>
           <div class="setting-desc">0 = the position's own stop %</div>
         </div>
@@ -1779,6 +1828,11 @@ const DEFAULTS = {
   'volume_profile.lookback_sessions': 63,
   'volume_profile.rows': 100,
   'volume_profile.value_area_pct': 70,
+  'stress_dip.strict_trend': 'true',
+  'short_mirror.strict_trend': 'true',
+  'trend.period': 200,
+  'trend.fast_period': 50,
+  'trend.slope_sessions': 20,
   'risk_management.trailing_stop_enabled': 'true',
   'risk_management.trailing_stop_follow_tp_targets': 'false',
   'risk_management.protection_gap_alert_delay_seconds': 30,

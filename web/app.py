@@ -1605,8 +1605,8 @@ def _sd_download_rows(tickers: list[str], period: str, chunk: int = 100):
                 yield t, rows
 
 
-def _sd_compute_signals(tickers: list[str], session_date: str,
-                        vp_cfg: "vprof.VpConfig | None" = None) -> tuple[dict, float | None]:
+def _sd_compute_signals(tickers: list[str], session_date: str, vp_cfg: "vprof.VpConfig | None" = None,
+                        trend_cfg: "sdip.TrendConfig | None" = None) -> tuple[dict, float | None]:
     """Thread body for the evening refresh: snapshots as of `session_date` for every ticker
     whose newest bar IS that session (stale/missing data never qualifies), plus that
     session's VIX close (None if Yahoo doesn't have it yet). With vp_cfg, each snapshot also
@@ -1620,7 +1620,7 @@ def _sd_compute_signals(tickers: list[str], session_date: str,
         if t == "^VIX":
             vix_close = rows[-1]["close"]
             continue
-        snap = sdip.snapshot_from_bars(t, rows, vp_cfg)
+        snap = sdip.snapshot_from_bars(t, rows, vp_cfg, trend_cfg)
         if snap is not None:
             snaps[t] = snap
     return snaps, vix_close
@@ -7304,7 +7304,8 @@ class DashboardState:
                 return
             await self._sm_log(f"Short mirror: downloading daily bars for {len(tickers)} stocks + VIX "
                                f"(session {session_date})...")
-            snaps, vix_close = await asyncio.to_thread(_sd_compute_signals, tickers, session_date, self._vp_cfg())
+            snaps, vix_close = await asyncio.to_thread(_sd_compute_signals, tickers, session_date,
+                                                       self._vp_cfg(), self._trend_cfg())
             if vix_close is None or len(snaps) < 0.5 * len(tickers):
                 self._short_refresh_retry_at = datetime.now() + timedelta(minutes=15)
                 await self._sm_log(
@@ -7965,6 +7966,10 @@ class DashboardState:
                 continue
             await self._short_cover(t, why)
 
+    def _trend_cfg(self) -> "sdip.TrendConfig":
+        """The shared long-term trend numbers (2026-12-01): period, fast average, slope window."""
+        return sdip.trend_cfg(self.config.get("trend"))
+
     def _vp_cfg(self) -> "vprof.VpConfig":
         """The shared volume-profile settings (2026-11-28) both strategies' pick order uses."""
         return vprof.vp_cfg(self.config.get("volume_profile"))
@@ -8146,7 +8151,8 @@ class DashboardState:
                 return
             await self._sd_log(f"Dip-buyer: downloading daily bars for {len(tickers)} stocks + VIX "
                                f"(session {session_date})...")
-            snaps, vix_close = await asyncio.to_thread(_sd_compute_signals, tickers, session_date, self._vp_cfg())
+            snaps, vix_close = await asyncio.to_thread(_sd_compute_signals, tickers, session_date,
+                                                       self._vp_cfg(), self._trend_cfg())
             if vix_close is None or len(snaps) < 0.5 * len(tickers):
                 self._stress_dip_refresh_retry_at = datetime.now() + timedelta(minutes=15)
                 await self._sd_log(
@@ -11714,7 +11720,7 @@ async def settings_page():
     # live settings.yaml usually lacks these sections (Apply Update never touches it), so every
     # field shows its CODE default -- a blank would render a wrong select and confuse a save.
     for section, defaults in (("stress_dip", sdip.STRESS_DIP_DEFAULTS), ("short_mirror", smir.SHORT_MIRROR_DEFAULTS),
-                              ("volume_profile", vprof.VOLUME_PROFILE_DEFAULTS)):
+                              ("volume_profile", vprof.VOLUME_PROFILE_DEFAULTS), ("trend", sdip.TREND_DEFAULTS)):
         sub = _NS()
         merged = dict(defaults)
         merged.update({k: v for k, v in (cfg.get(section) or {}).items() if v is not None and v != ""})
@@ -11927,6 +11933,12 @@ async def save_settings(payload: dict):
         "volume_profile.lookback_sessions": vprof.coerce_lookback,
         "volume_profile.rows": vprof.coerce_rows,
         "volume_profile.value_area_pct": vprof.coerce_value_area,
+        # Strict long-term trend (2026-12-01): per-strategy switch, shared numbers.
+        "stress_dip.strict_trend": lambda v: v == "true",
+        "short_mirror.strict_trend": lambda v: v == "true",
+        "trend.period": sdip.coerce_trend_period,
+        "trend.fast_period": sdip.coerce_trend_fast,
+        "trend.slope_sessions": sdip.coerce_trend_slope,
         "risk_management.trailing_stop_enabled": lambda v: v == "true",
         "risk_management.trailing_stop_follow_tp_targets": lambda v: v == "true",
         "risk_management.protection_gap_alert_delay_seconds": int,
