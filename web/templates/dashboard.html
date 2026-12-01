@@ -4307,8 +4307,13 @@ function _shortModeOn() {
   return !!(shortData && shortData.enabled && shortData.short_mode);
 }
 
+// The panel title counts what the cards show: only the stocks still waiting to be entered.
 function _shortListCount(sd) {
-  return Math.min(((sd && sd.candidates) || []).length, 25);
+  return Math.min(waitingCandidates(sd && sd.candidates, sd && sd.book).length, 25);
+}
+
+function _dipListCount(d) {
+  return waitingCandidates(d && d.candidates, d && d.book).length;
 }
 
 function _dipModeActive() {
@@ -4326,7 +4331,7 @@ function renderOnDeckView() {
       if (titleEl) titleEl.textContent = `On Deck — ${_shortListCount(shortData)} short`;
       renderShortGrid(shortData, false);
     } else {
-      if (titleEl) titleEl.textContent = `On Deck — ${(dipData.candidates || []).length}`;
+      if (titleEl) titleEl.textContent = `On Deck — ${_dipListCount(dipData)}`;
       renderDipGrid(dipData);
     }
   } else {
@@ -4338,7 +4343,7 @@ function renderOnDeckView() {
 function renderOnShoreView() {
   const titleEl = document.getElementById('watchlistPanelTitle');
   if (_shortModeOn()) {
-    if (titleEl) titleEl.textContent = `On Shore — ${((dipData && dipData.candidates) || []).length} long`;
+    if (titleEl) titleEl.textContent = `On Shore — ${_dipListCount(dipData)} long`;
     renderDipGrid(dipData || {}, true);
   } else {
     if (titleEl) titleEl.textContent = `On Shore — ${_shortListCount(shortData)} short`;
@@ -5114,10 +5119,18 @@ function exitMeta(d, c, stopPct, side) {
   return `trail starts ${sign}${stopPct.toFixed(1)}%`;
 }
 
+// On Deck shows only the stocks still waiting to be entered (2026-12-01, owner: "once a stock is in a trade.. it
+// probably should not stay in the on deck list"). A held (or pending) one lives in Open Positions, whose row opens the
+// same popup. Keeps the list's order.
+function waitingCandidates(cands, book) {
+  const held = book || {};
+  return (cands || []).filter(c => !held[c.ticker]);
+}
+
 function renderDipGrid(d, waiting) {
   const q = (document.getElementById('stockSearch').value || '').toLowerCase();
   const names = d.names || {};
-  let items = (d.candidates || []).map((c, i) => Object.assign({}, c, { rank: i + 1, name: names[c.ticker] || '' }));
+  let items = waitingCandidates(d.candidates, d.book).map((c, i) => Object.assign({}, c, { rank: i + 1, name: names[c.ticker] || '' }));
   if (q) items = items.filter(c => c.ticker.toLowerCase().includes(q) || c.name.toLowerCase().includes(q));
   const vix = d.vix_close;
   const vixOk = vix != null && vix >= d.vix_min;
@@ -5129,6 +5142,7 @@ function renderDipGrid(d, waiting) {
   if (items.length === 0) {
     const why = !d.signal_date ? 'Signals haven’t been computed yet (they run after each close).'
       : !vixOk ? `VIX closed below ${d.vix_min} — the dip-buyer only buys in stressed markets.`
+      : (d.candidates || []).length ? 'Every stock on this list is already in a trade (see Open Positions).'
       : `No stock met the rules at the last close: above its ${trendLabel(d)} average, 2-day RSI under ${d.rsi2_max}, $20M+ daily volume.`;
     setStockGridHtml(`<div class="stock-col">${header}<div style="color:var(--text-muted);padding:20px;text-align:center;font-size:12px;">${q ? 'No match for that search.' : why}</div></div>`);
     return;
@@ -5214,13 +5228,9 @@ function _shortStatus(c, sd, waiting) {
 
 function renderShortGrid(sd, waiting) {
   const q = (document.getElementById('stockSearch').value || '').toLowerCase();
-  const cands = (sd.candidates || []).slice(0, 25);
-  const listed = new Set(cands.map(c => c.ticker));
-  // Open shorts from earlier days that aren't on today's list still get a card.
-  const held = Object.entries(sd.book || {}).filter(([t]) => !listed.has(t)).map(([t, b]) => ({
-    ticker: t, company: b.company || '', close: b.entry_price, rsi2: b.rsi2, atr: b.atr, held: true,
-    poc_atr: ((sd.profiles || {})[t] || {}).poc_atr, vp_zone: ((sd.profiles || {})[t] || {}).zone }));
-  let items = held.concat(cands).map((c, i) => Object.assign({}, c, { rank: i + 1, name: c.company || '' }));
+  // Only stocks still waiting to be shorted; open shorts are in Open Positions (2026-12-01).
+  const cands = waitingCandidates(sd.candidates, sd.book).slice(0, 25);
+  let items = cands.map((c, i) => Object.assign({}, c, { rank: i + 1, name: c.company || '' }));
   if (q) items = items.filter(c => c.ticker.toLowerCase().includes(q) || c.name.toLowerCase().includes(q));
   const vix = sd.vix_close;
   const vixOk = vix != null && vix >= (sd.vix_min || 20);
@@ -5232,6 +5242,7 @@ function renderShortGrid(sd, waiting) {
   if (items.length === 0) {
     const why = !sd.signal_date ? 'The short list hasn’t been computed yet (it runs after each close).'
       : !vixOk ? `VIX closed below ${sd.vix_min || 20} — the short mirror only shorts in stressed markets.`
+      : (sd.candidates || []).length ? 'Every stock on this list is already in a trade (see Open Positions).'
       : `No stock met the rules at the last close: below its ${trendLabel(sd)} average, 2-day RSI over ${sd.rsi2_min || 90}, $20M+ daily volume.`;
     setStockGridHtml(`<div class="stock-col">${header}<div style="color:var(--text-muted);padding:20px;text-align:center;font-size:12px;">${q ? 'No match for that search.' : why}</div></div>`);
     return;
@@ -5253,14 +5264,14 @@ function renderShortGrid(sd, waiting) {
           <span class="btn-conv-sig-row">
             <span class="btn-conv-rr-stack">
               <span style="font-size:13px;font-weight:700;color:var(--text-primary);">RSI(2) ${(c.rsi2 ?? 0).toFixed(1)}</span>
-              <span style="font-size:13px;font-weight:700;color:var(--text-primary);">3-day ${chg != null ? (chg >= 0 ? '+' : '') + chg.toFixed(1) + '%' : (c.held ? 'held' : '—')}</span>
+              <span style="font-size:13px;font-weight:700;color:var(--text-primary);">3-day ${chg != null ? (chg >= 0 ? '+' : '') + chg.toFixed(1) + '%' : '—'}</span>
             </span>
             <span class="btn-sig-stack">
               <span class="btn-sig-code" style="color:${st.color};border-color:${st.color};">${st.label}</span>
               <span style="font-size:9px;color:var(--text-muted);">stop ≈ +${stopPct.toFixed(1)}%</span>
             </span>
           </span>
-          <span class="btn-meta">${c.held ? 'Shorted' : 'Close'} $${(c.close || 0).toFixed(2)} · ${exitMeta(sd, c, stopPct, 'short')}</span>
+          <span class="btn-meta">Close $${(c.close || 0).toFixed(2)} · ${exitMeta(sd, c, stopPct, 'short')}</span>
           <span class="btn-meta">${vpLine(c, 'short')}</span>
           <span class="btn-meta-wrap">${[c.sector || '', vs200 != null ? `${vs200.toFixed(1)}% vs ${trendLabel(sd)}` : '', c.dollar_volume ? `$${(c.dollar_volume / 1e6).toFixed(0)}M/day` : '', c.earnings_date ? `Earnings ${_dipDateLabel(c.earnings_date)}` : '', exd ? `Ex-div ${_dipDateLabel(exd)}` : ''].filter(Boolean).join(' · ')}</span>
         </span>
