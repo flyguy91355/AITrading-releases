@@ -27,13 +27,19 @@ _WIKI_SOURCES: list[tuple] = [
     ("S&P 600",
      "https://en.wikipedia.org/wiki/List_of_S%26P_600_companies",
      {}, ("Ticker symbol", "Symbol", "Ticker")),
+    # 2026-12-01: Wikipedia moved these two tables off the index articles onto their own list pages. The old
+    # addresses failed every day and the bot reused a cache from 2026-07-09 / 2026-08-14 without anyone noticing.
     ("Nasdaq 100",
-     "https://en.wikipedia.org/wiki/Nasdaq-100",
+     "https://en.wikipedia.org/wiki/List_of_NASDAQ-100_companies",
      {"id": "constituents"}, ("Ticker", "Symbol")),
     ("Dow Jones 30",
-     "https://en.wikipedia.org/wiki/Dow_Jones_Industrial_Average",
-     {}, ("Symbol", "Ticker")),
+     "https://en.wikipedia.org/wiki/List_of_Dow_Jones_Industrial_Average_companies",
+     {"id": "constituents"}, ("Symbol", "Ticker")),
 ]
+
+# A cached list this many days old means the source has been failing for a while (likely a changed page): the
+# fallback still uses it, but logs an error instead of a warning.
+_STALE_ERROR_DAYS = 7
 
 _SOURCE_MAP: dict[str, tuple] = {src[0]: src for src in _WIKI_SOURCES}
 
@@ -113,7 +119,16 @@ def get_universe(enabled: list[str] | None = None) -> list[str]:
             # Fall back to stale cache rather than nothing
             if entry and entry.get("tickers"):
                 combined.update(entry["tickers"])
-                logger.warning("Using stale cache for %s (%d stocks)", label, len(entry["tickers"]))
+                try:
+                    age = (datetime.now() - datetime.fromisoformat(entry["cached_at"])).days
+                except Exception:
+                    age = None
+                if age is not None and age > _STALE_ERROR_DAYS:
+                    logger.error("Using stale cache for %s (%d stocks, %d days old) -- the source page may have "
+                                 "changed: %s", label, len(entry["tickers"]), age, url)
+                else:
+                    logger.warning("Using stale cache for %s (%d stocks, %s)", label, len(entry["tickers"]),
+                                   f"{age} days old" if age is not None else "age unknown")
 
     if cache_dirty:
         try:
