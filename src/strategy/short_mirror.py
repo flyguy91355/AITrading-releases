@@ -343,6 +343,20 @@ def exit_window_open(sessions: list[dict], day: str, now_hhmm: str, cfg: ShortMi
     return sdip.exit_window_open(sessions, day, now_hhmm, cfg)
 
 
+# How long a market buy-back waits for its fill before it is cancelled (2026-12-02: was 30 s, like the entries'
+# old wait; the entries have waited 90 s since v1.0.143).
+COVER_WAIT_S = 90
+
+
+def open_settled(sessions: list[dict], day: str, now_hhmm: str, cfg: ShortMirrorConfig) -> bool:
+    """True from today's open + entry_delay_minutes (9:35). Before that, this paper account's market orders barely
+    fill: sent 9:30-9:34 (Oct-Dec 2026), 21 of 31 weren't filled and the median fill took 76 s, against 3.5 s for
+    9:35-9:39 and 1.3 s later (2026-12-02 live: eight 9:30-9:34 buy-backs cancelled unfilled after 30 s). A short
+    with a resting stop keeps it until then; the market buy-backs wait for this."""
+    s = sdip.session_for(sessions, day)
+    return bool(s) and now_hhmm >= sdip.add_minutes(s["open"], cfg.entry_delay_minutes)
+
+
 def unknown_shorts(positions: list[dict], book: dict, in_flight: set | frozenset) -> list[str]:
     """Short positions at the broker that the short mirror didn't open (and isn't opening) --
     e.g. a long-side double sell once shorting is on. The caller alerts and covers them."""

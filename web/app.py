@@ -1552,6 +1552,32 @@ def _load_short_mirror_json(path: Path, label: str) -> dict:
     return {}
 
 
+def _short_cover_rows(path: Path, since: str) -> list[dict]:
+    """Recent Exits (2026-12-02, owner: "many shares got covered, but doesnt show up in the recent sells"): every
+    Short Mirror buy-back from its own trade log, shaped like /api/trade-history's sell rows (action "COVER").
+    Short trades never reach trade_history. Read-only; a missing log or a bad line gives no rows, never an error."""
+    out: list[dict] = []
+    try:
+        lines = Path(path).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(r, dict) or r.get("event") != "cover" or str(r.get("at") or "") < since:
+            continue
+        out.append({
+            "ticker": r.get("ticker"), "action": "COVER", "side": "short",
+            "shares": float(r.get("qty") or 0), "price": r.get("price"), "pnl": r.get("pnl"),
+            "timestamp": r.get("at"), "reason": r.get("reason") or "Not recorded", "is_estimated": False,
+            "trade_id": None, "entry_price": r.get("entry_price"), "entry_date": r.get("entry_date"),
+            "partial": bool(r.get("partial")),
+        })
+    return out
+
+
 def _append_short_mirror_jsonl(path: Path, rec: dict) -> None:
     """Append-only JSONL (veto checks, and one line per short opened / covered -- kept apart
     from the long trade log, which the tax package and benchmark read)."""
@@ -7655,7 +7681,9 @@ class DashboardState:
             await self._sm_log(f"Buy stop placed: {int(b['qty'])} @ ${stop_px:.2f}", ticker=t)
             return True
         except Exception as e:
-            await self._sm_log(f"Buy stop ${smir.effective_stop(b):.2f} could not be placed: {e}", "error", ticker=t)
+            why = (" -- the price is already over it, so the short is bought back instead"
+                   if "greater than current price" in str(e) else "")
+            await self._sm_log(f"Buy stop ${smir.effective_stop(b):.2f} could not be placed: {e}{why}", "error", ticker=t)
             return False
 
     async def _short_record_close(self, t: str, price, qty, reason: str) -> None:
@@ -7677,6 +7705,23 @@ class DashboardState:
                            f"(shorted @ ${float(b['entry_price']):.2f}) -- {reason} | {pnl_txt}",
                            "buy" if (pnl or 0) >= 0 else "warning", ticker=t)
         asyncio.create_task(_notify(f"COVER {t} (short mirror)", f"{reason} | {pnl_txt}", tags="white_check_mark"))
+
+    async def _short_record_partial(self, t: str, price, qty, reason: str) -> None:
+        """Part of a buy-back filled before it was cancelled (CELH 2026-12-02: 8 of 14; XRAY: 1 of 49). Those shares
+        are covered for real: their own cover record, the book keeps the rest (the caller sets the new qty)."""
+        b = self._short_book.get(t)
+        if not b or not price or not qty:
+            return
+        q = abs(float(qty))
+        pnl = smir.short_pnl(float(b["entry_price"]), float(price), q)
+        _append_short_mirror_jsonl(_SHORT_MIRROR_TRADES_PATH, {
+            "event": "cover", "at": datetime.now().isoformat(timespec="seconds"), "ticker": t, "qty": q,
+            "price": price, "entry_price": b["entry_price"], "entry_date": b.get("entry_date"), "pnl": pnl,
+            "reason": f"{reason} (part of the order filled)", "partial": True, "is_paper": self._short_is_paper()})
+        await self._short_resync_value()
+        await self._sm_log(f"COVERED {q:g} of {int(b['qty'])} shares @ ${float(price):.2f} (shorted @ "
+                           f"${float(b['entry_price']):.2f}) -- part of the buy-back filled | P&L ${pnl:+,.2f}",
+                           "buy" if pnl >= 0 else "warning", ticker=t)
 
     async def _short_cover(self, t: str, reason: str) -> bool:
         """Cover one short: cancel its buy stop (and confirm), re-read the real position (a
@@ -7711,7 +7756,7 @@ class DashboardState:
             order = await broker.submit_order(_BrokerOrder(
                 ticker=t, side=_OrderSide.BUY, order_type=_OrderType.MARKET, quantity=qty,
                 client_order_id=f"short-cover-{t}-{_uuid.uuid4().hex[:8]}"))
-            final = await self._short_wait_terminal(order.broker_order_id, 30)
+            final = await self._short_wait_terminal(order.broker_order_id, smir.COVER_WAIT_S)
             if final is not None and final.status == OrderStatus.FILLED:
                 await self._short_record_close(t, final.filled_price, final.filled_quantity, reason)
                 return True
@@ -7727,9 +7772,15 @@ class DashboardState:
             if pos is None or float(pos.get("shares", 0)) >= 0:
                 await self._short_record_close(t, getattr(final, "filled_price", None), b["qty"], reason)
                 return True
+            part = int(round(float(getattr(final, "filled_quantity", 0) or 0))) if final is not None else 0
+            if 0 < part < qty and getattr(final, "filled_price", None):
+                await self._short_record_partial(t, final.filled_price, part, reason)
             b["qty"] = int(round(abs(float(pos["shares"]))))
-            await self._sm_log(f"Cover order didn't fill ({getattr(final, 'status', None)}) -- stop restored, "
-                               f"retrying", "error", ticker=t)
+            await asyncio.to_thread(_save_short_mirror_book, dict(self._short_book))
+            await self._sm_log(f"Cover order didn't fill in {smir.COVER_WAIT_S} s ({getattr(final, 'status', None)})"
+                               + (f" -- {part} of {qty} shares bought back" if 0 < part < qty else "")
+                               + " -- putting the buy stop back; if the price is already over it, the next check "
+                                 "buys it back", "error", ticker=t)
             await self._short_place_stop(t)
             return False
         except Exception as e:
@@ -7796,6 +7847,9 @@ class DashboardState:
             return
         s_today = sdip.session_for(sessions, today)
         regular = bool(s_today and s_today["open"] <= hhmm < s_today["close"]) and self._is_market_open()
+        # 2026-12-02: no market buy-back of a short that still has its resting stop until open + 5 (9:35) -- this
+        # paper account barely fills market orders in the first minutes (smir.open_settled).
+        settled = regular and smir.open_settled(sessions, today, hhmm, cfg)
         shorts = {p["ticker"]: p for p in positions if float(p.get("shares", 0)) < 0}
 
         # Accidental-short guard (two ticks in a row, so an in-flight open never trips it).
@@ -7856,6 +7910,17 @@ class DashboardState:
                 b["lastday_price"] = float(p["lastday_price"])
             changed = True
             real_qty = int(round(abs(float(p["shares"]))))
+            if real_qty != int(b["qty"]) and b.get("stop_order_id"):
+                # RCUS 2026-12-02: its resting stop filled in pieces at the open (26 short -> 17 -> flat). A stop
+                # part-way through filling is left to finish -- cancelling it to resize would drop the filled part.
+                try:
+                    st0 = await broker.get_order_status(b["stop_order_id"])
+                except Exception:
+                    st0 = None
+                if st0 is not None and st0.status == OrderStatus.PARTIAL:
+                    await self._sm_log(f"The buy stop is filling ({real_qty} of {int(b['qty'])} shares still short)"
+                                       f" -- leaving it to finish", ticker=t, once_key=f"stopfill-{t}-{today}")
+                    continue
             if real_qty != int(b["qty"]):
                 await self._sm_log(f"Share count {int(b['qty'])} -> {real_qty} at the broker -- resizing the stop",
                                    "warning", ticker=t)
@@ -7899,19 +7964,21 @@ class DashboardState:
                 if (rest_px and want_px < rest_px - 0.005 and self._exit_order_maintenance_window_open()):
                     # The trail came down: move the resting buy stop to it (in place; Alpaca gives the
                     # replacement a new id). Price already over it in regular hours = cover now.
-                    if regular and b["last_price"] >= want_px:
+                    if settled and b["last_price"] >= want_px:
                         await self._short_cover(t, f"price ${b['last_price']:.2f} is over the trail ${want_px:.2f}")
                         continue
                     # Outside regular hours (2026-12-01): Alpaca rejects a stop the price is already through (this
                     # account's own "stop price must be ... current price" rejections), and a stop only triggers in
                     # regular hours anyway. Keep the resting stop; at the open the branch above buys it back.
                     refused_key = f"{today}|{want_px:.2f}"
-                    if not regular and b["last_price"] >= want_px:
+                    if not settled and b["last_price"] >= want_px:
+                        at = sdip.add_minutes(s_today["open"], cfg.entry_delay_minutes) if s_today else "9:35"
                         await self._sm_log(f"Price ${b['last_price']:.2f} is already over the new buy stop ${want_px:.2f}"
-                                           f" -- keeping the current stop and buying it back at the open",
-                                           "warning", ticker=t, once_key=f"over-{t}-{refused_key}")
+                                           f" -- keeping the current stop and buying it back at {at.lstrip('0')}"
+                                           f" (Alpaca fills market orders slowly right after the open)",
+                                           "warning", ticker=t, once_key=f"over-{t}-{refused_key}-{regular}")
                         continue
-                    if not regular and self._short_move_refused.get(t) == refused_key:
+                    if not settled and self._short_move_refused.get(t) == refused_key:
                         continue
                     new_id = await broker.replace_order(sid, stop_price=want_px)
                     if new_id:
@@ -7919,9 +7986,9 @@ class DashboardState:
                         b["stop_order_id"] = new_id
                         await self._sm_log(f"Buy stop moved down to the trail: ${rest_px:.2f} -> ${want_px:.2f}",
                                            ticker=t)
-                    elif not regular:
-                        # Refused outside regular hours: cancelling would leave the short with no stop until the
-                        # open. Keep it; the open moves it (or buys the short back if the price is over it).
+                    elif not settled:
+                        # Refused outside regular hours or in the first 5 minutes: cancelling would leave the short
+                        # with no stop. Keep it; from 9:35 it moves (or the short is bought back if over it).
                         self._short_move_refused[t] = refused_key
                         await self._sm_log(f"Alpaca refused moving the buy stop to ${want_px:.2f} outside regular hours"
                                            f" -- keeping the current stop (${rest_px:.2f}) and retrying at the open",
@@ -13634,7 +13701,9 @@ async def get_trade_history():
             })
 
     estimated = await _reconstruct_missing_tp_fills(buys_by_ticker)
-    return buys + sells + estimated
+    # Short Mirror buy-backs (2026-12-02, Recent Exits): only in their own log, never in trade_history.
+    covers = _short_cover_rows(_SHORT_MIRROR_TRADES_PATH, state.live_account_start)
+    return buys + sells + estimated + covers
 
 
 @app.get("/api/performance-history")

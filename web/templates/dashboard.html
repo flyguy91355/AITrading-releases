@@ -1126,7 +1126,7 @@ tbody tr:hover { background: var(--bg-card-hover); }
            SELL rows only -- no new endpoint needed. -->
       <div style="margin-top:16px;padding-top:12px;border-top:1px solid var(--border);">
         <div style="font-size:12px;font-weight:700;letter-spacing:0.5px;color:var(--red);text-transform:uppercase;margin-bottom:8px;">
-          Recent Sells
+          Recent Exits
         </div>
         <table>
           <thead>
@@ -1134,22 +1134,22 @@ tbody tr:hover { background: var(--bg-card-hover); }
               <th>Ticker</th>
               <th>ID</th>
               <th class="right">Shares</th>
-              <th class="right">Sell Price</th>
-              <th class="right">Proceeds</th>
+              <th class="right">Exit Price</th>
+              <th class="right">Value</th>
               <th class="right">P/L</th>
               <th>Date</th>
               <th>Reason</th>
             </tr>
           </thead>
           <tbody id="sellsBody">
-            <tr><td colspan="8"><div class="empty-state"><div class="icon">📉</div>No sells yet</div></td></tr>
+            <tr><td colspan="8"><div class="empty-state"><div class="icon">📉</div>No exits yet</div></td></tr>
           </tbody>
         </table>
         <!-- View all (2026-10-26, owner request) -- this table keeps only the newest 30;
              the All Sells window below holds every one, with period filters. -->
         <div id="sellsMoreRow" style="display:none;justify-content:space-between;align-items:center;gap:8px;margin-top:8px;">
           <span id="sellsMoreCount" style="font-size:11px;color:var(--text-muted);"></span>
-          <button onclick="openAllSells()" style="background:none;border:1px solid var(--accent);color:var(--accent);border-radius:6px;padding:4px 10px;font-size:11px;font-weight:600;cursor:pointer;">View all sells →</button>
+          <button onclick="openAllSells()" style="background:none;border:1px solid var(--accent);color:var(--accent);border-radius:6px;padding:4px 10px;font-size:11px;font-weight:600;cursor:pointer;">View all exits →</button>
         </div>
       </div>
     </div>
@@ -1244,7 +1244,7 @@ tbody tr:hover { background: var(--bg-card-hover); }
 <div class="trade-modal-overlay" id="allSellsModal" style="z-index:95;" onclick="if(event.target===this)closeAllSells()">
   <div class="trade-modal" style="max-width:1100px;width:94vw;height:88vh;display:flex;flex-direction:column;">
     <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;">
-      <h3 style="margin:0;font-size:17px;">All Sells</h3>
+      <h3 style="margin:0;font-size:17px;">All Exits</h3>
       <button class="cancel-btn" onclick="closeAllSells()" style="padding:4px 12px;">✕</button>
     </div>
     <div class="as-toolbar">
@@ -1275,8 +1275,8 @@ tbody tr:hover { background: var(--bg-card-hover); }
             <th data-sort="ticker" onclick="setAllSellsSort('ticker')">Ticker</th>
             <th data-sort="trade_id" onclick="setAllSellsSort('trade_id')">ID</th>
             <th class="right" data-sort="shares" onclick="setAllSellsSort('shares')">Shares</th>
-            <th class="right" data-sort="price" onclick="setAllSellsSort('price')">Sell Price</th>
-            <th class="right" data-sort="proceeds" onclick="setAllSellsSort('proceeds')">Proceeds</th>
+            <th class="right" data-sort="price" onclick="setAllSellsSort('price')">Exit Price</th>
+            <th class="right" data-sort="proceeds" onclick="setAllSellsSort('proceeds')">Value</th>
             <th class="right" data-sort="pnl" onclick="setAllSellsSort('pnl')">P/L</th>
             <th data-sort="timestamp" onclick="setAllSellsSort('timestamp')">Date</th>
             <th data-sort="reason" onclick="setAllSellsSort('reason')">Reason</th>
@@ -3725,7 +3725,7 @@ async function fetchTradeHistory() {
     // Each row is now clickable, opening a detail modal via its index into _tradeHistoryData.
     el.innerHTML = sorted.map((t, i) => {
       const isBuy = t.action === 'BUY' || t.signal === 'BUY' || t.signal === 'STRONG BUY';
-      const label = isBuy ? (t.signal || 'BUY') : 'SELL';
+      const label = isBuy ? (t.signal || 'BUY') : (t.action === 'COVER' ? 'COVER' : 'SELL');
       const color = isBuy ? 'var(--green)' : 'var(--red)';
       const ts = t.timestamp ? t.timestamp.replace('T', ' ').slice(0, 16) : '';
       const price = isBuy ? (t.real_fill_price != null ? t.real_fill_price : t.entry_price) : t.price;
@@ -3823,8 +3823,31 @@ function _sellsParseYmd(s) {
 function sellReasonCategory(reason) {
   const r = (reason || '').toLowerCase();
   if (r.startsWith('take-profit')) return 'tp';
-  if (r.includes('stop') && !r.includes('stop/tp')) return 'stop';
+  if ((r.includes('stop') || r.includes('trail')) && !r.includes('stop/tp')) return 'stop';
   return 'other';
+}
+
+// Recent Exits (2026-12-02, owner: "many shares got covered, but doesnt show up in the recent sells"): a long sale
+// (action SELL) or a Short Mirror buy-back (action COVER, from GET /api/trade-history's short-mirror rows).
+function isExitRow(t) { return !!t && (t.action === 'SELL' || t.action === 'COVER'); }
+
+// A buy-back's raw reason (web/app.py _short_cover / _short_monitor / _short_exits) in plain words.
+function formatCoverReason(reason) {
+  const raw = reason || '';
+  const part = raw.includes('(part of the order filled)');
+  const r = raw.replace(' (part of the order filled)', '').toLowerCase();
+  let label;
+  if (r === 'buy stop filled') label = 'Buy stop';
+  else if (/^price \$[\d.]+ is (at or )?over the (trail|stop)/.test(r)) label = 'Price over its stop (bought back at market)';
+  else if (r === 'manual cover') label = 'Manual';
+  else if (r.includes('could not be')) label = "Stop couldn't be placed (bought back at market)";
+  else if (r.startsWith('position closed at the broker')) label = 'Closed at the broker';
+  else label = raw.replace(' (part of the order filled)', '') || 'Not recorded';
+  return `Short cover — ${label}${part ? ', part of the order' : ''}`;
+}
+
+function formatExitReason(t) {
+  return t && t.action === 'COVER' ? formatCoverReason(t.reason) : formatSellReason(t ? t.reason : null);
 }
 
 // { start, end } for a period button: start inclusive, end exclusive, null = open-ended.
@@ -3901,27 +3924,27 @@ function _sellsCsvField(value) {
 // Exactly the rows on screen, in on-screen order; dates in the same local clock the
 // table shows, the full trade ID, and the same reason label.
 function sellsToCsv(rows) {
-  const lines = ['Date,Ticker,Trade ID,Shares,Sell Price,Proceeds,P/L,Reason,Estimated'];
+  const lines = ['Date,Ticker,Side,Trade ID,Shares,Exit Price,Value,P/L,Reason,Estimated'];
   for (const { t } of rows) {
     const shares = t.shares || 0, price = t.price || 0;
     const ts = parseUtcTimestamp(t.timestamp);
     lines.push([
       ts ? ts.toLocaleString('sv-SE').slice(0, 16) : '',
-      t.ticker, t.trade_id || '', String(+shares.toFixed(6)), price.toFixed(2),
-      (shares * price).toFixed(2), t.pnl != null ? t.pnl.toFixed(2) : '',
-      formatSellReason(t.reason), t.is_estimated ? 'yes' : '',
+      t.ticker, t.action === 'COVER' ? 'Short cover' : 'Sell', t.trade_id || '', String(+shares.toFixed(6)),
+      price.toFixed(2), (shares * price).toFixed(2), t.pnl != null ? t.pnl.toFixed(2) : '',
+      formatExitReason(t), t.is_estimated ? 'yes' : '',
     ].map(_sellsCsvField).join(','));
   }
   return lines.join('\r\n');
 }
 
 function sellsCsvFilename(period, opts, now) {
-  if (period === 'month') return `sells-${opts.month}.csv`;
-  if (period === 'year') return `sells-${opts.year}.csv`;
-  if (period === 'ytd') return `sells-ytd-${now.getFullYear()}.csv`;
-  if (period === 'week') return `sells-week-of-${_sellsYmd(sellsPeriodRange('week', opts, now).start)}.csv`;
-  if (period === 'custom') return `sells-${opts.from || 'start'}-to-${opts.to || 'now'}.csv`;
-  return 'sells-all.csv';
+  if (period === 'month') return `exits-${opts.month}.csv`;
+  if (period === 'year') return `exits-${opts.year}.csv`;
+  if (period === 'ytd') return `exits-ytd-${now.getFullYear()}.csv`;
+  if (period === 'week') return `exits-week-of-${_sellsYmd(sellsPeriodRange('week', opts, now).start)}.csv`;
+  if (period === 'custom') return `exits-${opts.from || 'start'}-to-${opts.to || 'now'}.csv`;
+  return 'exits-all.csv';
 }
 
 // Picker choices run from the first sell's month/year through now, newest first, so a
@@ -3956,8 +3979,10 @@ function sellRowHtml({ t, i }) {
     // price and pnl (pnl = (price - entry) * shares), same math already used elsewhere in
     // this file for reconstructing an implied cost basis from a known sale.
     let pnlStr = '—';
+    const isCover = t.action === 'COVER';
     if (pnl != null && shares > 0) {
-      const impliedEntry = price - (pnl / shares);
+      // a buy-back: pnl = (short price - cover price) * shares, so the short price is price + pnl / shares
+      const impliedEntry = isCover ? price + (pnl / shares) : price - (pnl / shares);
       const pnlPct = impliedEntry > 0 ? (pnl / (shares * impliedEntry)) * 100 : null;
       pnlStr = `${pnl >= 0 ? '+$' : '-$'}${Math.abs(pnl).toFixed(2)}` +
                (pnlPct != null ? ` (${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(1)}%)` : '');
@@ -3975,15 +4000,18 @@ function sellRowHtml({ t, i }) {
     const idStr = t.trade_id
       ? `<span style="font-family:monospace;font-size:10px;color:var(--text-muted);" title="${t.trade_id}">${t.trade_id.slice(0, 8)}</span>`
       : '<span style="color:var(--text-muted);">—</span>';
+    const shortTag = isCover
+      ? ' <span style="color:#f87171;border:1px solid rgba(239,68,68,.6);border-radius:4px;padding:0 4px;font-size:10px;font-weight:700;">SHORT</span>'
+      : '';
     return `<tr onclick="openTradeDetail(${i})" style="cursor:pointer;">
-      <td class="ticker-cell">${t.ticker}</td>
+      <td class="ticker-cell">${t.ticker}${shortTag}</td>
       <td>${idStr}</td>
       <td class="right">${shares.toFixed(3)}</td>
       <td class="right">$${price.toFixed(2)}</td>
       <td class="right">$${proceeds.toFixed(2)}</td>
       <td class="right" style="${pnlCl}">${pnlStr}${estBadge}</td>
       <td style="white-space:nowrap;">${dateStr}</td>
-      <td>${formatSellReason(t.reason)}</td>
+      <td>${formatExitReason(t)}</td>
     </tr>`;
 }
 
@@ -3996,18 +4024,18 @@ function renderSellsTable(allTrades) {
   // up at all, since its first commit, unlike the Trades tab list right above it).
   const allSells = allTrades
     .map((t, i) => ({ t, i }))
-    .filter(x => x.t.action === 'SELL');
+    .filter(x => isExitRow(x.t));
   const sells = allSells.slice(0, 30);
   const moreRow = document.getElementById('sellsMoreRow');
   if (moreRow) {
     moreRow.style.display = allSells.length ? 'flex' : 'none';
     document.getElementById('sellsMoreCount').textContent = allSells.length > 30
-      ? `Showing newest 30 of ${allSells.length} sells`
-      : `${allSells.length} sell${allSells.length === 1 ? '' : 's'}`;
+      ? `Showing newest 30 of ${allSells.length} exits`
+      : `${allSells.length} exit${allSells.length === 1 ? '' : 's'}`;
   }
   refreshAllSellsIfOpen();
   if (sells.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="8"><div class="empty-state"><div class="icon">📉</div>No sells yet</div></td></tr>';
+    tbody.innerHTML = '<tr><td colspan="8"><div class="empty-state"><div class="icon">📉</div>No exits yet</div></td></tr>';
     return;
   }
   tbody.innerHTML = sells.map(sellRowHtml).join('');
@@ -4086,7 +4114,7 @@ function renderAllSells() {
   const s = _allSellsState;
   if (!s) return;
   const now = new Date();
-  const allSells = _tradeHistoryData.map((t, i) => ({ t, i })).filter(x => x.t.action === 'SELL');
+  const allSells = _tradeHistoryData.map((t, i) => ({ t, i })).filter(x => isExitRow(x.t));
 
   const months = sellsMonthOptions(allSells, now);
   const years = sellsYearOptions(allSells, now);
@@ -4115,14 +4143,14 @@ function renderAllSells() {
   const stat = (label, value, style = '') =>
     `<div class="as-stat"><div class="as-stat-label">${label}</div><div class="as-stat-value" style="${style}">${value}</div></div>`;
   document.getElementById('allSellsTotals').innerHTML =
-    stat('Sells', sum.count) +
-    stat('Proceeds', `$${sum.proceeds.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`) +
+    stat('Exits', sum.count) +
+    stat('Value', `$${sum.proceeds.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`) +
     stat('Realized P/L', `${sum.pnl < 0 ? '-' : '+'}$${Math.abs(sum.pnl).toFixed(2)}`, `color:${pnlColor}`) +
-    stat('Winning / losing sells', `${sum.wins} / ${sum.losses}`);
+    stat('Winning / losing exits', `${sum.wins} / ${sum.losses}`);
 
   document.getElementById('allSellsBody').innerHTML = rows.length
     ? rows.map(sellRowHtml).join('')
-    : '<tr><td colspan="8"><div class="empty-state"><div class="icon">📉</div>No sells match this period and filter</div></td></tr>';
+    : '<tr><td colspan="8"><div class="empty-state"><div class="icon">📉</div>No exits match this period and filter</div></td></tr>';
 }
 
 function exportAllSellsCsv() {
@@ -4165,7 +4193,7 @@ function openTradeDetail(index) {
   let rows = `
     <div style="display:grid;grid-template-columns:auto 1fr;gap:6px 16px;font-size:13px;">
       <div style="color:var(--text-muted);">Ticker</div><div style="font-weight:600;">${t.ticker}</div>
-      <div style="color:var(--text-muted);">Action</div><div>${isBuy ? (t.signal || 'BUY') : 'SELL'}</div>
+      <div style="color:var(--text-muted);">Action</div><div>${isBuy ? (t.signal || 'BUY') : (t.action === 'COVER' ? 'COVER (short buy-back)' : 'SELL')}</div>
       <div style="color:var(--text-muted);">Shares</div><div>${(t.shares||0).toFixed(4)}</div>
       <div style="color:var(--text-muted);">Price</div><div>$${(price||0).toFixed(2)}</div>
       <div style="color:var(--text-muted);">Timestamp</div><div>${fullTs}</div>`;
@@ -4173,7 +4201,11 @@ function openTradeDetail(index) {
     const pnlColor = (t.pnl||0) >= 0 ? 'var(--green)' : 'var(--red)';
     rows += `
       <div style="color:var(--text-muted);">P&L</div><div style="color:${pnlColor};font-weight:600;">${t.pnl != null ? `$${t.pnl >= 0 ? '+' : ''}${t.pnl.toFixed(2)}` : 'Not recorded'}</div>
-      <div style="color:var(--text-muted);">Reason</div><div>${t.reason ? formatSellReason(t.reason) : 'Not recorded'}</div>`;
+      <div style="color:var(--text-muted);">Reason</div><div>${t.reason ? formatExitReason(t) : 'Not recorded'}</div>`;
+    if (t.action === 'COVER' && t.entry_price != null) {
+      rows += `
+      <div style="color:var(--text-muted);">Shorted at</div><div>$${Number(t.entry_price).toFixed(2)}${t.entry_date ? ` on ${t.entry_date}` : ''}</div>`;
+    }
   } else {
     if (t.conviction != null) rows += `<div style="color:var(--text-muted);">Conviction</div><div>${t.conviction}/10</div>`;
     if (t.stop_loss != null) rows += `<div style="color:var(--text-muted);">Stop Loss</div><div>$${t.stop_loss.toFixed(2)}</div>`;
