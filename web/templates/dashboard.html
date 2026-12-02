@@ -1472,6 +1472,7 @@ let heldTickers = new Set();
 let currentRunStatus = 'running';
 let tickerSignals = {};  // cache for re-applying badges after grid re-render
 let positionData = {};   // ticker → full position object (includes TPs, opened_at)
+let shortPositionData = {}; // ticker → open Short Mirror short (2026-12-02: for the Manual Trade window's Cover)
 
 // ── WebSocket ──────────────────────────────────────────────────────────────
 
@@ -3453,7 +3454,7 @@ function shortPositionRowHtml(s) {
       <td class="right">${daysHeld === null ? '—' : daysHeld < 1 ? '<1d' : `${daysHeld}d`}</td>
       <td class="right">${stopColor ? `<span style="color:${stopColor}">${stopTxt}</span>` : stopTxt}</td>
       <td class="right" style="font-size:11px;color:var(--text-muted);">trail / day 20</td>
-      <td></td>
+      <td><button class="sell-btn" onclick="event.stopPropagation();coverShort('${s.ticker}')" ${!brokerConnected ? 'disabled' : ''} title="End this short: buy it back at market (9:30 to 4:00 ET)">Cover</button></td>
     </tr>`;
 }
 
@@ -3462,6 +3463,7 @@ function renderPositions(positions, shorts) {
   const countEl = document.getElementById('positionCount');
   positions = positions || [];
   shorts = shorts || [];
+  shortPositionData = Object.fromEntries(shorts.map(s => [s.ticker, s]));   // the Manual Trade window's Cover list
   const n = positions.length + shorts.length;
   countEl.textContent = n > 0 ? `(${n})` : '';
   if (n === 0) {
@@ -6533,6 +6535,18 @@ function sellPosition(ticker) {
   closeManualTradeModal();
 }
 
+// Manual cover of a short (2026-12-02, owner: "on aitrading i can not manually end a trade"):
+// shorts aren't in portfolio.positions, so they have their own command. The server buys it back
+// the way the bot does (cancel the stop, market buy of the shares short) in regular hours only.
+function coverShort(ticker) {
+  if (!brokerConnected) return;
+  const s = shortPositionData[ticker];
+  const qty = s ? Math.abs(s.shares) : null;
+  if (!confirm(`End the ${ticker} short? This buys back ${qty != null ? qty + ' shares' : 'every share'} at market and cancels its stop.`)) return;
+  ws.send(JSON.stringify({command: 'cover_short', ticker}));
+  closeManualTradeModal();
+}
+
 function updateBrokerBadge(status) {
   const el = document.getElementById('brokerBadge');
   if (status && status.connected) {
@@ -7565,7 +7579,8 @@ function openManualTradeModal() {
   sellList.innerHTML = '';
   if (positionData) {
     const positions = Object.values(positionData);
-    if (positions.length === 0) {
+    const shorts = Object.values(shortPositionData);
+    if (positions.length === 0 && shorts.length === 0) {
       sellList.innerHTML = '<div style="color:var(--text-muted);font-size:13px;padding:8px 0;">No open positions</div>';
     } else {
       positions.forEach(p => {
@@ -7576,6 +7591,16 @@ function openManualTradeModal() {
           <div style="display:flex;align-items:center;gap:8px;">
             <span style="color:${color};font-size:12px;">${parseFloat(pnl)>=0?'+':''}${pnl}%</span>
             <button class="cancel-btn" style="padding:4px 12px;font-size:12px;" onclick="sellPosition('${p.ticker}')">Sell</button>
+          </div>
+        </div>`;
+      });
+      shorts.forEach(s => {
+        const color = s.pnl_pct >= 0 ? 'var(--green)' : 'var(--red)';
+        sellList.innerHTML += `<div style="display:flex;align-items:center;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border);">
+          <div><strong>${s.ticker}</strong> <span style="color:#f87171;border:1px solid rgba(239,68,68,.6);border-radius:4px;padding:0 4px;font-size:10px;font-weight:700;">SHORT</span> <span style="font-size:12px;color:var(--text-muted)">${Math.abs(s.shares)} shares @ $${s.entry_price.toFixed(2)}</span></div>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <span style="color:${color};font-size:12px;">${s.pnl_pct >= 0 ? '+' : ''}${s.pnl_pct.toFixed(1)}%</span>
+            <button class="cancel-btn" style="padding:4px 12px;font-size:12px;" onclick="coverShort('${s.ticker}')">Cover</button>
           </div>
         </div>`;
       });

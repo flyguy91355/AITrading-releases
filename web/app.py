@@ -4278,6 +4278,15 @@ class DashboardState:
             finally:
                 self._confirm_in_progress.discard(signal.ticker)
 
+        elif cmd == "cover_short":
+            # Manual cover of a Short Mirror short (2026-12-02): shorts never enter
+            # portfolio.positions, so execute_sell can't reach them.
+            ok, err = await self._manual_short_cover(data.get("ticker", ""))
+            if ok:
+                await self.broadcast({"type": "portfolio", "portfolio": self.get_portfolio_snapshot()})
+            else:
+                await websocket.send_json({"type": "trade_error", "error": err})
+
         elif cmd == "execute_sell":
             ticker = data.get("ticker", "")
             if not self.broker_connected:
@@ -7728,6 +7737,36 @@ class DashboardState:
             return False
         finally:
             self._short_covering.discard(t)
+
+    async def _manual_short_cover(self, t: str) -> tuple[bool, str]:
+        """The owner ends a short by hand from the dashboard (2026-12-02, owner: "on aitrading i can not
+        manually end a trade" -- the shorts had no Sell button). The bot's own buy-back
+        (_short_cover: cancel the buy stop and confirm it, re-read the real position, a market
+        buy for exactly the shares short, confirmed by the order's own status; unfilled -> the
+        stop goes back). Regular session hours only, from Alpaca's calendar so half-days close
+        on time: a market buy outside them would sit waiting for the open."""
+        t = (t or "").strip().upper()
+        if not self.broker_connected:
+            return False, "Broker not connected"
+        if t not in self._short_book:
+            return False, f"No short position in {t}"
+        if t in self._short_covering:
+            return False, f"{t} is already being bought back"
+        try:
+            sessions = await self._stress_dip_sessions()
+        except Exception:
+            sessions = []
+        now = self._now_et()
+        s_today = sdip.session_for(sessions, now.date().isoformat())
+        hhmm = now.strftime("%H:%M")
+        if not (s_today and s_today["open"] <= hhmm < s_today["close"] and self._is_market_open()):
+            hours = (f"{s_today['open'].lstrip('0')} to {s_today['close']} ET today" if s_today
+                     else "9:30 to 16:00 ET on market days")
+            return False, f"The market is closed -- a short can be bought back by hand from {hours}"
+        await self._sm_log("Manual cover requested from the dashboard -- buying it back at market", ticker=t)
+        if await self._short_cover(t, "manual cover"):
+            return True, ""
+        return False, f"{t} wasn't bought back (see the AI log) -- its stop is still in place"
 
     async def _short_cover_unknown(self, t: str) -> None:
         """The accidental-short guard's cover: a short the mirror never opened (e.g. a
@@ -14693,7 +14732,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 await state.remove_on_deck_candidate(
                     data.get("ticker", ""), data.get("permanent", False), data.get("days", 1),
                     data.get("note", ""))
-            elif cmd in ("execute_buy", "confirm_buy", "execute_sell", "cancel_order"):
+            elif cmd in ("execute_buy", "confirm_buy", "execute_sell", "cover_short", "cancel_order"):
                 await state.handle_trade_command(data, websocket)
 
     except WebSocketDisconnect:
