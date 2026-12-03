@@ -7971,16 +7971,17 @@ class DashboardState:
                     # account's own "stop price must be ... current price" rejections), and a stop only triggers in
                     # regular hours anyway. Keep the resting stop; at the open the branch above buys it back.
                     refused_key = f"{today}|{want_px:.2f}"
+                    at = (sdip.add_minutes(s_today["open"], cfg.entry_delay_minutes) if s_today else "9:35").lstrip("0")
                     if not settled and b["last_price"] >= want_px:
-                        at = sdip.add_minutes(s_today["open"], cfg.entry_delay_minutes) if s_today else "9:35"
                         await self._sm_log(f"Price ${b['last_price']:.2f} is already over the new buy stop ${want_px:.2f}"
-                                           f" -- keeping the current stop and buying it back at {at.lstrip('0')}"
+                                           f" -- keeping the current stop and buying it back at {at}"
                                            f" (Alpaca fills market orders slowly right after the open)",
                                            "warning", ticker=t, once_key=f"over-{t}-{refused_key}-{regular}")
                         continue
                     if not settled and self._short_move_refused.get(t) == refused_key:
                         continue
                     new_id = await broker.replace_order(sid, stop_price=want_px)
+                    refusal = getattr(broker, "last_replace_error", None)   # read before the next await
                     if new_id:
                         self._short_move_refused.pop(t, None)
                         b["stop_order_id"] = new_id
@@ -7989,9 +7990,14 @@ class DashboardState:
                     elif not settled:
                         # Refused outside regular hours or in the first 5 minutes: cancelling would leave the short
                         # with no stop. Keep it; from 9:35 it moves (or the short is bought back if over it).
+                        # The log gives Alpaca's own reason (2026-12-02: its premarket price was already over the
+                        # new stop while the bot's price wasn't, and the old text blamed after-hours limits).
                         self._short_move_refused[t] = refused_key
-                        await self._sm_log(f"Alpaca refused moving the buy stop to ${want_px:.2f} outside regular hours"
-                                           f" -- keeping the current stop (${rest_px:.2f}) and retrying at the open",
+                        refusal = ("Alpaca's price is already over it" if refusal and "greater than current price"
+                                   in refusal else f"Alpaca said: {refusal}" if refusal else "no reason given")
+                        await self._sm_log(f"Alpaca refused moving the buy stop to ${want_px:.2f} ({refusal}) -- keeping"
+                                           f" the current stop (${rest_px:.2f}); at {at} it's moved, or the short is"
+                                           f" bought back if the price is over it",
                                            "warning", ticker=t, once_key=f"refused-{t}-{refused_key}")
                     else:
                         await broker.cancel_order(sid)

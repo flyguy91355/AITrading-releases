@@ -80,6 +80,10 @@ class AlpacaBroker(Broker):
         self.config = config
         self.paper = config["trading"]["paper_trading"]
         self.api: tradeapi.REST | None = None
+        # Alpaca's own reason for the last refused replace_order (None after one that worked), so a caller can
+        # report the real cause (2026-12-02: "stop price must be greater than current price" was logged as an
+        # after-hours refusal). Read it right after the call, before the next await.
+        self.last_replace_error: str | None = None
 
     async def _call_with_rate_limit_retry(self, func, *args, **kwargs):
         """Runs a blocking Alpaca SDK call via asyncio.to_thread, with bounded
@@ -320,9 +324,11 @@ class AlpacaBroker(Broker):
             result = await self._call_with_rate_limit_retry(
                 lambda: self.api.replace_order(broker_order_id, **kwargs))
             logger.info("Alpaca order replaced: %s -> %s", broker_order_id, result.id)
+            self.last_replace_error = None
             return result.id
         except Exception as e:
             logger.warning("Failed to replace Alpaca order %s: %s", broker_order_id, e)
+            self.last_replace_error = str(e) or type(e).__name__
             return None
 
     async def get_asset_flags(self, ticker: str) -> dict:
