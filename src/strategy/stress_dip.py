@@ -696,8 +696,16 @@ def trend_avg(snap: TickerSnapshot) -> tuple[int, float | None]:
 
 def build_veto_prompt(*, today: str, ticker: str, company: str, price: float,
                       snap: TickerSnapshot, vix_close: float, stop_pct: float,
-                      earnings_date: str, headlines: list[str], max_hold: int) -> str:
+                      earnings_date: str, headlines: list[str], max_hold: int,
+                      exit_mode: str = "average") -> str:
     per, ma = trend_avg(snap)
+    # GitHub #182 (2026-12-02): describe the exit actually in use (the live default is the trailing stop).
+    if exit_mode in ("trail", "tighten"):
+        exit_txt = (f"It sells on a trailing stop that starts about {stop_pct:.1f}% below the buy price and "
+                    f"tightens as the price rises, or after {max_hold} trading days at most.")
+    else:
+        exit_txt = (f"It sells on the first close back above the 5-day\naverage, or after {max_hold} trading days "
+                    f"at most, with a hard stop about {stop_pct:.1f}% below\nthe buy price.")
     vs_trend = 100.0 * (snap.close / ma - 1) if ma else float("nan")
     news = "\n".join(f"- {h}" for h in headlines[:12]) or "- (no headlines found)"
     chg = f"{snap.change_3d_pct:+.1f}%" if snap.change_3d_pct is not None else "n/a"
@@ -707,9 +715,8 @@ TODAY'S DATE: {today}
 
 THE STRATEGY (fixed rules, not yours to change): it buys liquid US stocks that are in a
 long-term uptrend (above their {per}-day average) right after a sharp 2-3 day drop, only while
-the market is stressed (VIX 20 or higher). It sells on the first close back above the 5-day
-average, or after {max_hold} trading days at most, with a hard stop about {stop_pct:.1f}% below
-the buy price. Historically about 70% of these trades bounce within a few days.
+the market is stressed (VIX 20 or higher). {exit_txt} Historically about 70% of these trades bounce within a
+few days.
 
 YOUR ONLY JOB: decide whether there is a SPECIFIC, CONCRETE reason this particular drop is
 not an ordinary pullback and is likely to keep falling over the next 1-{max_hold} trading days.

@@ -75,6 +75,18 @@ def format_qty(quantity: float) -> str:
     return qty_str or "0"
 
 
+class PositionReadError(RuntimeError):
+    """get_position couldn't ask Alpaca (network error, 429 past the retry budget, 5xx) -- NOT "no position".
+    GitHub #170: callers used to read every failure as "already flat" and booked closes / skipped stops on it."""
+
+
+def _is_not_found(e: Exception) -> bool:
+    """Alpaca's "doesn't exist" answer. Probed live 2026-12-02 (read-only): a position the account doesn't hold
+    -> HTTP 404, code 40410000, "position does not exist"; an unknown client_order_id -> 404, 40410000, "order not
+    found for ...". The docs list only the 200 responses for both endpoints."""
+    return getattr(e, "status_code", None) == 404 or getattr(e, "code", None) == 40410000
+
+
 class AlpacaBroker(Broker):
     def __init__(self, config: dict):
         self.config = config
@@ -331,6 +343,37 @@ class AlpacaBroker(Broker):
             self.last_replace_error = str(e) or type(e).__name__
             return None
 
+    async def get_order_by_client_id(self, client_order_id: str) -> Order | None:
+        """GET /v2/orders:by_client_order_id (GitHub #175): find an order whose submit call raised after Alpaca may
+        have accepted it. None only on Alpaca's 404 "order not found" (probed live 2026-12-02); any other failure
+        raises, so a caller never mistakes "couldn't ask" for "no order"."""
+        try:
+            result = await self._call_with_rate_limit_retry(self.api.get_order_by_client_order_id, client_order_id)
+        except Exception as e:
+            if _is_not_found(e):
+                return None
+            raise
+        side = OrderSide.BUY if result.side == "buy" else OrderSide.SELL
+        try:
+            order_type = OrderType(str(result.type))
+        except ValueError:
+            order_type = OrderType.MARKET
+        return Order(
+            ticker=result.symbol, side=side, order_type=order_type,
+            quantity=float(result.qty) if result.qty else 0.0,
+            notional_value=float(result.notional) if getattr(result, "notional", None) else None,
+            status=ALPACA_STATUS_MAP.get(result.status, OrderStatus.PENDING),
+            filled_price=float(result.filled_avg_price) if result.filled_avg_price is not None else None,
+            filled_quantity=float(result.filled_qty) if result.filled_qty is not None else 0.0,
+            broker_order_id=result.id,
+            client_order_id=client_order_id,
+        )
+
+    async def get_calendar(self, start: str, end: str):
+        """Alpaca's market calendar through the 429 retry wrapper (GitHub #184: two callers called
+        api.get_calendar directly)."""
+        return await self._call_with_rate_limit_retry(self.api.get_calendar, start, end)
+
     async def get_asset_flags(self, ticker: str) -> dict:
         """Short Mirror (2026-11-27): GET /v2/assets/{symbol} -- tradable / shortable /
         easy_to_borrow (Alpaca docs: ETB shorts follow the standard path with $0 borrow fees;
@@ -398,14 +441,17 @@ class AlpacaBroker(Broker):
         once, before its per-ticker loop) can't see an order a concurrent _execute_sell
         call placed moments later, so a subsequent placement attempt computed its split
         against a share count that was already partially or fully spoken for.
-        Returns None if Alpaca has no open position for this ticker at all (already fully
-        closed) -- Alpaca's docs don't specify the exact error for this case, so any
-        exception from the lookup is treated as "no real position to protect right now"
-        rather than assumed to be some other kind of failure."""
+        Returns None only when Alpaca says there is no position (HTTP 404 "position does not
+        exist", probed live 2026-12-02). Any other failure raises PositionReadError
+        (GitHub #170): "couldn't ask" is never "flat"."""
         try:
             p = await self._call_with_rate_limit_retry(self.api.get_position, ticker)
-        except Exception:
-            return None
+        except Exception as e:
+            # GitHub #170 (2026-12-02): only Alpaca's "position does not exist" (404) means flat. Any other failure
+            # raises PositionReadError so callers keep (or restore) the stop instead of assuming the position closed.
+            if _is_not_found(e):
+                return None
+            raise PositionReadError(f"couldn't read the {ticker} position: {e}") from e
         return {
             "ticker": p.symbol,
             "shares": float(p.qty),
@@ -422,7 +468,9 @@ class AlpacaBroker(Broker):
                 "type": o.type,
                 # Notional (dollar-amount) orders have qty=None until filled -- fall back to
                 # notional so a still-open notional order isn't misread as qty=0/nonexistent.
+                # "notional" (GitHub #184) says when "qty" is really dollars: share-count readers check it.
                 "qty": float(o.qty) if o.qty else (float(o.notional) if getattr(o, "notional", None) else 0.0),
+                "notional": float(o.notional) if not o.qty and getattr(o, "notional", None) else None,
                 "limit_price": float(o.limit_price) if o.limit_price else None,
                 "stop_price": float(o.stop_price) if o.stop_price else None,
             }

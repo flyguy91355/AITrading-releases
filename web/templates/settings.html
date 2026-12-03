@@ -2223,13 +2223,22 @@ function openKeyModal(k) {
   _editingKey = k;
   document.getElementById('keyModalTitle').textContent = 'Edit — ' + KEY_NAMES[k];
   document.getElementById('keyModalLabel').textContent = k;
-  document.getElementById('keyModalInput').value = _keyData[k] || SERVER_KEY_VALUES[k] || '';
+  // GitHub #172 (2026-12-02): the page only ever gets "...last4" for a secret -- show that as a hint, never
+  // pre-fill it (saving it back would overwrite the real key). The base URL isn't a secret: pre-fill it.
+  const _shown = _keyData[k] || SERVER_KEY_VALUES[k] || '';
+  const _isUrl = k === 'ALPACA_BASE_URL';
+  document.getElementById('keyModalInput').value = _isUrl ? _shown : '';
+  document.getElementById('keyModalInput').placeholder = _isUrl ? '' :
+    (_shown ? 'Set (ends ' + _shown.replace(/^\.+/, '') + ') -- type a new value to replace it' : 'Not set');
   const secretKey = KEY_SECRETS[k];
   const secretRow = document.getElementById('keyModalSecretRow');
   if (secretKey) {
     secretRow.style.display = 'block';
     secretRow.querySelector('label').textContent = secretKey;
-    document.getElementById('keyModalSecretInput').value = _keyData[secretKey] || '';
+    document.getElementById('keyModalSecretInput').value = '';
+    const _sec = _keyData[secretKey] || '';
+    document.getElementById('keyModalSecretInput').placeholder = _sec ?
+      'Set (ends ' + _sec.replace(/^\.+/, '') + ') -- type a new value to replace it' : 'Not set';
   } else {
     secretRow.style.display = 'none';
   }
@@ -2257,7 +2266,7 @@ async function saveKeyModal() {
   const resp = await fetch('/api/keys', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(payload)});
   const status = document.getElementById('keys-status');
   if (resp.ok) {
-    Object.assign(_keyData, payload);
+    Object.keys(payload).forEach(k => { _keyData[k] = k === 'ALPACA_BASE_URL' ? payload[k] : '...' + payload[k].slice(-4); });
     status.style.color = 'var(--green)';
     status.textContent = 'Key saved';
     closeKeyModal();

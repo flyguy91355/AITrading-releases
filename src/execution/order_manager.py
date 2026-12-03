@@ -1323,15 +1323,42 @@ class OrderManager:
             "buy_fair_value": _report.fair_value_estimate if _report else None,
         }
 
+    async def _find_accepted_order(self, order: Order, submit_err: Exception) -> Order:
+        """GitHub #175 (2026-12-02): submit_order raised, but Alpaca may already have accepted the order (a timeout or
+        reset after the request landed). Look it up by its client_order_id (GET /v2/orders:by_client_order_id; an
+        unknown id is a 404, probed live) a few times before calling the buy failed -- an accepted order left
+        untracked became a long with no stop. Re-raises the original error when no order is found or the lookup
+        itself fails."""
+        lookup = getattr(self.broker, "get_order_by_client_id", None)
+        if lookup is None or not order.client_order_id:
+            raise submit_err
+        for attempt in range(3):
+            try:
+                found = await lookup(order.client_order_id)
+            except Exception as e:
+                logger.warning("%s: submit failed (%s) and the order lookup failed too (%s)",
+                               order.ticker, submit_err, e)
+                raise submit_err
+            if found is not None:
+                logger.warning("%s: submit raised (%s) but Alpaca has the order %s (%s) -- tracking it",
+                               order.ticker, submit_err, found.broker_order_id, found.status.value)
+                return found
+            await asyncio.sleep(1.0)
+        raise submit_err
+
     async def _execute_buy(self, signal) -> Order | None:
         order = Order(
             ticker=signal.ticker,
             side=OrderSide.BUY,
             order_type=OrderType.MARKET,
             notional_value=round(signal.position_size_dollars, 2),
+            client_order_id=f"buy-{signal.ticker}-{uuid.uuid4().hex[:8]}",
         )
 
-        result = await self.broker.submit_order(order)
+        try:
+            result = await self.broker.submit_order(order)
+        except Exception as submit_err:
+            result = await self._find_accepted_order(order, submit_err)
 
         actual_shares = result.filled_quantity if result.filled_quantity is not None else signal.shares
 
@@ -2340,7 +2367,16 @@ class OrderManager:
                         # wrong" case.
                         _get_position = getattr(self.broker, "get_position", None)
                         if _get_position is not None:
-                            _real_pos = await _get_position(ticker)
+                            try:
+                                _real_pos = await _get_position(ticker)
+                            except Exception as _pe:
+                                # GitHub #170 (2026-12-02): "couldn't ask Alpaca" is not "flat". The stops are
+                                # already cancelled above, so place them from the local count rather than leave
+                                # the position unprotected until the next pass.
+                                logger.warning("sync_exit_orders: %s position read failed (%s) -- placing exit "
+                                               "orders from the local share count", ticker, _pe)
+                                _real_pos = {"ticker": ticker, "shares": pos.shares,
+                                             "qty_available": pos.shares}
                             if _real_pos is None:
                                 logger.info(
                                     "sync_exit_orders: %s has no real Alpaca position "
@@ -2757,6 +2793,9 @@ class OrderManager:
             # SELL stop that ADDS to the short. Record what they owe (Portfolio.total_value
             # nets it out of Alpaca's cash, which holds the short proceeds), then drop them.
             self.portfolio.short_liability = _short_liability(positions)
+            # GitHub #171: the empty-response guard below must see the UNFILTERED answer -- with only shorts left
+            # at Alpaca the long list is legitimately empty and every real long close has to be detected.
+            alpaca_returned_any = bool(positions)
             positions = [p for p in positions if p["shares"] >= 0]
             alpaca_tickers = {p["ticker"] for p in positions}
 
@@ -3061,7 +3100,7 @@ class OrderManager:
             # Detect positions closed by Alpaca (stop/TP filled).
             # Guard: empty list — likely transient API error, not simultaneous close of all positions.
             apparent_closes = [t for t in self.portfolio.positions if t not in alpaca_tickers]
-            if not positions and self.portfolio.positions:
+            if not alpaca_returned_any and self.portfolio.positions:
                 logger.warning(
                     "Alpaca returned 0 positions but we have %d locally — "
                     "skipping close-sync to avoid false position wipes",

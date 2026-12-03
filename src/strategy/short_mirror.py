@@ -86,6 +86,10 @@ SHORT_MIRROR_DEFAULTS = {
     # (docs/research/2026-12-01-short-regime-exit/): -4.5%/yr vs -5.9% for no lock, worst drop -45% vs -52%.
     "long_mode_lock": True,
     "long_mode_lock_pct": 75.0,
+    # GitHub #169 (2026-12-02, owner chose "why not more?" over a shared 20): longs still held + every short +
+    # the new one stay at or under this % of equity. 150 lets about 10 shorts run beside 20 longs; without it the
+    # two books could reach ~200% on margin. The long side is already bounded (free cash nets 2x the shorts).
+    "max_gross_exposure_pct": 150.0,
 }
 
 
@@ -124,6 +128,7 @@ class ShortMirrorConfig:
     strict_trend: bool
     long_mode_lock: bool
     long_mode_lock_pct: float
+    max_gross_exposure_pct: float
 
 
 def short_mirror_cfg(raw: dict | None) -> ShortMirrorConfig:
@@ -167,6 +172,7 @@ def short_mirror_cfg(raw: dict | None) -> ShortMirrorConfig:
         strict_trend=_as_bool(merged["strict_trend"]),
         long_mode_lock=_as_bool(merged["long_mode_lock"]),
         long_mode_lock_pct=coerce_lock_pct(merged["long_mode_lock_pct"]),
+        max_gross_exposure_pct=max(0.0, float(merged["max_gross_exposure_pct"])),
     )
 
 
@@ -365,6 +371,16 @@ def unknown_shorts(positions: list[dict], book: dict, in_flight: set | frozenset
                   and p["ticker"] not in book and p["ticker"] not in in_flight)
 
 
+def gross_exposure_ok(long_value: float, short_value: float, new_short_value: float, equity: float,
+                      cap_pct: float) -> bool:
+    """GitHub #169: True when longs + shorts + the new short stay at or under cap_pct of equity. Unknown or
+    non-positive equity says no (never size on a broken read)."""
+    vals = (long_value, short_value, new_short_value, equity, cap_pct)
+    if not all(_finite(v) for v in vals) or equity <= 0:
+        return False
+    return abs(long_value) + abs(short_value) + abs(new_short_value) <= equity * cap_pct / 100.0 + 1e-9
+
+
 def short_liability(positions: list[dict]) -> float:
     """What the account's short positions owe at market: the sum of |market value| over every
     position with negative shares. Portfolio.total_value subtracts it, because Alpaca's cash
@@ -383,8 +399,15 @@ def short_liability(positions: list[dict]) -> float:
 def build_short_veto_prompt(*, today: str, ticker: str, company: str, price: float,
                             snap: TickerSnapshot, vix_close: float, stop_pct: float,
                             earnings_date: str, ex_dividend_date: str, headlines: list[str],
-                            max_hold: int) -> str:
+                            max_hold: int, exit_mode: str = "average") -> str:
     per, ma = sdip.trend_avg(snap)
+    # GitHub #182 (2026-12-02): describe the exit actually in use (the live default is the trailing stop).
+    if exit_mode in ("trail", "tighten"):
+        exit_txt = (f"It covers on a trailing buy stop that starts about {stop_pct:.1f}% above the short price and "
+                    f"tightens as the price falls, or after {max_hold} trading days at most.")
+    else:
+        exit_txt = (f"It covers\non the first close back under the 5-day average, or after {max_hold} trading days "
+                    f"at most, with a\nhard buy stop about {stop_pct:.1f}% above the short price.")
     vs_trend = 100.0 * (snap.close / ma - 1) if ma else float("nan")
     news = "\n".join(f"- {h}" for h in headlines[:12]) or "- (no headlines found)"
     chg = f"{snap.change_3d_pct:+.1f}%" if snap.change_3d_pct is not None else "n/a"
@@ -394,9 +417,7 @@ TODAY'S DATE: {today}
 
 THE STRATEGY (fixed rules, not yours to change): it sells short liquid US stocks that are in a
 long-term downtrend (below their {per}-day average) right after a sharp 2-3 day bounce, only while
-the market is weak and stressed (S&P 500 below its 50-day average and VIX 20 or higher). It covers
-on the first close back under the 5-day average, or after {max_hold} trading days at most, with a
-hard buy stop about {stop_pct:.1f}% above the short price.
+the market is weak and stressed (S&P 500 below its 50-day average and VIX 20 or higher). {exit_txt}
 
 YOUR ONLY JOB: decide whether there is a SPECIFIC, CONCRETE reason this particular bounce is
 not an ordinary dead-cat bounce and is likely to keep rising over the next 1-{max_hold} trading

@@ -298,13 +298,33 @@ async def login_page(request: Request):
     return _LOGIN_PAGE_HTML.replace("__ERROR_HTML__", "")
 
 
+_LOGIN_FAILS: dict[str, list[float]] = {}   # GitHub #183: client IP -> recent failed-login times (monotonic s)
+_LOGIN_WINDOW_S, _LOGIN_MAX_FAILS = 300, 5
+
+
+def _login_locked_out(fails: list[float], now: float) -> bool:
+    """5 wrong passwords inside 5 minutes locks that address out until the oldest one ages out."""
+    return sum(1 for t in fails if now - t < _LOGIN_WINDOW_S) >= _LOGIN_MAX_FAILS
+
+
 @app.post("/login")
 async def login_submit(request: Request):
+    import hmac as _hmac
+    import time as _time
+    ip = request.client.host if request.client else "?"
+    now = _time.monotonic()
+    fails = [t for t in _LOGIN_FAILS.get(ip, []) if now - t < _LOGIN_WINDOW_S]
+    if _login_locked_out(fails, now):
+        error_html = '<div class="error">Too many attempts -- wait a few minutes</div>'
+        return HTMLResponse(_LOGIN_PAGE_HTML.replace("__ERROR_HTML__", error_html), status_code=429)
     form = await request.form()
-    password = form.get("password", "")
-    if password and password == _DASHBOARD_PASSWORD:
+    password = str(form.get("password", "") or "")
+    # GitHub #183 (2026-12-02): constant-time compare.
+    if password and _hmac.compare_digest(password.encode("utf-8"), _DASHBOARD_PASSWORD.encode("utf-8")):
+        _LOGIN_FAILS.pop(ip, None)
         request.session["authenticated"] = True
         return RedirectResponse("/", status_code=303)
+    _LOGIN_FAILS[ip] = fails + [now]
     error_html = '<div class="error">Incorrect password</div>'
     return HTMLResponse(_LOGIN_PAGE_HTML.replace("__ERROR_HTML__", error_html), status_code=401)
 
@@ -1682,13 +1702,54 @@ def _sd_recent_lows(tickers: list[str]) -> dict[str, list[tuple[str, float]]]:
             for t, rows in _sd_download_rows(list(tickers), "2mo")}
 
 
+def _mask_key(name: str, value: str) -> str:
+    """GitHub #172 (2026-12-02): what the Settings page may see of a credential -- "...last4" for a secret, the full
+    value only for ALPACA_BASE_URL (an endpoint, not a secret), "" when unset. The page only needs set/not set."""
+    value = str(value or "")
+    if not value:
+        return ""
+    return value if name == "ALPACA_BASE_URL" else "..." + value[-4:]
+
+
+def _key_value_ok(value: str) -> bool:
+    """GitHub #183: a credential written into .env as k=v must be one line with no spaces -- a newline would add
+    arbitrary extra lines to .env."""
+    v = str(value or "")
+    return bool(v) and not any(ch.isspace() for ch in v)
+
+
+def _yahoo_symbol(ticker: str) -> str:
+    """Alpaca/Wikipedia symbol -> Yahoo's (BRK.B -> BRK-B). GitHub #179: the one mapper every Yahoo lookup uses."""
+    return str(ticker or "").strip().upper().replace(".", "-")
+
+
+def _next_ex_dividend_estimate(ex_dates: list, today: date) -> str:
+    """GitHub #179 (2026-12-02): Yahoo's calendar 'Ex-Dividend Date' is often the LAST one, so a regular payer
+    passed the short's ex-dividend block. From the past ex-dates (oldest first): last + the median of the last
+    four gaps, rolled forward to today or later. "" when there's too little history (fewer than 2 dates) or the
+    last one is over 400 days old (no longer paying)."""
+    ds = sorted(d for d in ex_dates if isinstance(d, date))
+    if len(ds) < 2 or (today - ds[-1]).days > 400:
+        return ""
+    last = ds[-5:]
+    gaps = sorted((b - a).days for a, b in zip(last, last[1:]) if (b - a).days > 0)
+    if not gaps:
+        return ""
+    step = gaps[len(gaps) // 2]
+    nxt = ds[-1] + timedelta(days=step)
+    while nxt < today:
+        nxt += timedelta(days=step)
+    return nxt.isoformat()
+
+
 def _sd_ticker_facts(ticker: str) -> dict:
     """Sector, company name and next earnings date (YYYY-MM-DD, or "") from Yahoo, for the
-    sector-concentration gate and the Claude veto prompt. Never raises."""
-    out = {"sector": "", "company": ticker, "earnings_date": "", "ex_dividend_date": ""}
+    sector-concentration gate and the Claude veto prompt. Never raises. "calendar_ok" False = Yahoo's
+    earnings/dividend data couldn't be read (GitHub #179: shorts skip the stock on that)."""
+    out = {"sector": "", "company": ticker, "earnings_date": "", "ex_dividend_date": "", "calendar_ok": False}
     try:
         import yfinance as yf
-        tk = yf.Ticker(ticker.replace(".", "-"))
+        tk = yf.Ticker(_yahoo_symbol(ticker))
         try:
             info = tk.info or {}
             out["sector"] = info.get("sector") or ""
@@ -1709,8 +1770,19 @@ def _sd_ticker_facts(ticker: str) -> dict:
             exd = exd.date() if hasattr(exd, "date") else exd
             if isinstance(exd, date):
                 out["ex_dividend_date"] = exd.isoformat()
+            out["calendar_ok"] = True
         except Exception:
             pass
+        if out["calendar_ok"] and (not out["ex_dividend_date"] or out["ex_dividend_date"] < date.today().isoformat()):
+            # The calendar's date is missing or already past: estimate the next one from the payment history.
+            try:
+                past = [ts.date() for ts in tk.dividends.index]
+                est = _next_ex_dividend_estimate(past, date.today())
+                if est:
+                    out["ex_dividend_date"] = est
+                    out["ex_dividend_estimated"] = True
+            except Exception:
+                out["calendar_ok"] = False
     except Exception:
         pass
     return out
@@ -4174,6 +4246,16 @@ class DashboardState:
                 entry = self.add_ai_log(ticker, "ERROR",
                     f"Auto-close rejected by broker: {order.status.value} — {reason}", "error")
                 await self.broadcast({"type": "ai_log", "entry": entry})
+            else:
+                # GitHub #176 (2026-12-02): None = the sell wasn't attempted (another order path held this ticker's
+                # lock, e.g. sync_exit_orders replacing its stop). The caller set a 5-minute cooldown first;
+                # clear it so the next check retries instead of silently waiting -- or holding a session-20 time
+                # exit overnight.
+                self._auto_close_cooldown.pop(ticker, None)
+                entry = self.add_ai_log(ticker, "AUTO_TRADE",
+                    f"Auto-close not sent yet — {reason} — another order for {ticker} was in progress; "
+                    f"retrying next check", "warning")
+                await self.broadcast({"type": "ai_log", "entry": entry})
         except Exception as e:
             entry = self.add_ai_log(ticker, "ERROR", f"Auto-close failed: {e}", "error")
             await self.broadcast({"type": "ai_log", "entry": entry})
@@ -4187,6 +4269,10 @@ class DashboardState:
             valid_tickers = await self.watchlist_manager.get_active_tickers()
             if ticker not in valid_tickers:
                 await websocket.send_json({"type": "trade_error", "error": f"Invalid ticker: {ticker}"})
+                return
+            if self._ticker_is_short(ticker):
+                await websocket.send_json({"type": "trade_error", "error": f"{ticker} is shorted by the Short "
+                                           f"Mirror -- end the short first (its Cover button), then buy"})
                 return
             if not self.broker_connected:
                 await websocket.send_json({"type": "trade_error", "error": "Broker not connected"})
@@ -4235,6 +4321,10 @@ class DashboardState:
             pending = self.pending_confirmations.pop(conf_id, None)
             if not pending:
                 await websocket.send_json({"type": "trade_error", "error": "Confirmation expired or invalid"})
+                return
+            if self._ticker_is_short(getattr(pending["signal"], "ticker", "")):
+                await websocket.send_json({"type": "trade_error", "error": "That stock is shorted by the Short "
+                                           "Mirror -- end the short first (its Cover button), then buy"})
                 return
             elapsed = (now_ts - pending["created_at"]).total_seconds()
             if elapsed > 60:
@@ -4479,13 +4569,15 @@ class DashboardState:
                       "balance change), use Settings > Recalibrate Drawdown Baseline")
         return diag
 
-    async def _earnings_soon(self, ticker: str, days: int = 2) -> tuple[bool, str]:
-        """Return (True, date_str) if earnings fall within `days` calendar days, else (False, '')."""
+    async def _earnings_soon(self, ticker: str, days: int = 2, fail_closed: bool = False) -> tuple[bool, str]:
+        """Return (True, date_str) if earnings fall within `days` calendar days, else (False, '').
+        GitHub #179 (2026-12-02): a data error lets a buy through (fail open, the long side's long-standing choice)
+        but blocks a short with fail_closed=True -- (True, "unreadable")."""
         def _fetch():
             try:
                 import yfinance as yf
                 from datetime import date, timedelta
-                cal = yf.Ticker(ticker).calendar
+                cal = yf.Ticker(_yahoo_symbol(ticker)).calendar
                 if not cal:
                     return False, ""
                 dates = cal.get("Earnings Date", []) if isinstance(cal, dict) else []
@@ -4502,7 +4594,8 @@ class DashboardState:
                         pass
                 return False, ""
             except Exception:
-                return False, ""  # fail open — never block a buy due to data errors
+                # fail open for buys -- never block a buy due to data errors; shorts fail closed
+                return (True, "unreadable") if fail_closed else (False, "")
         return await asyncio.to_thread(_fetch)
 
     async def _recent_momentum_ok(self, ticker: str, minutes: int = 10, tolerance: float = 0.997) -> bool:
@@ -4577,7 +4670,9 @@ class DashboardState:
         try:
             broker = self.order_manager.broker
             if hasattr(broker, "api") and broker.api:
-                cal = await asyncio.to_thread(broker.api.get_calendar, today_str, today_str)
+                # GitHub #184: through the broker's 429 retry wrapper when it has one.
+                cal = (await broker.get_calendar(today_str, today_str) if hasattr(broker, "get_calendar")
+                       else await asyncio.to_thread(broker.api.get_calendar, today_str, today_str))
                 self._is_holiday = len(cal) == 0
                 answered = True
                 if self._is_holiday:
@@ -5161,6 +5256,9 @@ class DashboardState:
 
         skipped = []
         for ticker, qty, mkt_value in legacy:
+            if self._ticker_is_short(ticker):
+                skipped.append(ticker)
+                continue
             # Only rebuy if signal is BUY or STRONG BUY
             sig_info = self.ticker_signals.get(ticker, {})
             sig_str = sig_info.get("signal", "").upper()
@@ -7531,11 +7629,17 @@ class DashboardState:
         if not (flags.get("tradable") and flags.get("shortable") and flags.get("easy_to_borrow")):
             await self._sm_mark(t, "skipped", "Skipped -- not easy to borrow at Alpaca")
             return False
-        soon, edate = await self._earnings_soon(t, cfg.earnings_block_days)
+        soon, edate = await self._earnings_soon(t, cfg.earnings_block_days, fail_closed=True)
         if soon:
-            await self._sm_mark(t, "skipped", f"Skipped -- earnings on {edate}")
+            await self._sm_mark(t, "skipped", "Skipped -- the earnings date couldn't be read (shorts skip on "
+                                "missing data)" if edate == "unreadable" else f"Skipped -- earnings on {edate}")
             return False
         facts = await asyncio.to_thread(_sd_ticker_facts, t)
+        if facts.get("calendar_ok") is False:
+            # GitHub #179 (2026-12-02): no earnings/dividend data = no short (a short owes any dividend).
+            await self._sm_mark(t, "skipped", "Skipped -- Yahoo's earnings/dividend data couldn't be read (shorts "
+                                "skip on missing data)")
+            return False
         exdiv = facts.get("ex_dividend_date") or c.get("ex_dividend_date") or ""
         if smir.date_within(exdiv, today, cfg.ex_dividend_block_days):
             await self._sm_mark(t, "skipped", f"Skipped -- ex-dividend on {exdiv} (a short owes the dividend)")
@@ -7575,7 +7679,7 @@ class DashboardState:
         prompt = smir.build_short_veto_prompt(
             today=today, ticker=t, company=facts.get("company") or t, price=price, snap=snap,
             vix_close=float(vix), stop_pct=stop_pct, earnings_date=facts.get("earnings_date", ""),
-            ex_dividend_date=exdiv, headlines=headlines, max_hold=cfg.max_hold_sessions)
+            ex_dividend_date=exdiv, headlines=headlines, max_hold=smir.max_hold(cfg), exit_mode=cfg.exit_mode)
         text = await self.research_engine.ask_stress_dip_veto(t, prompt)
         verdict = smir.parse_veto_response(text or "")
         asyncio.create_task(asyncio.to_thread(_append_short_mirror_jsonl, _SHORT_MIRROR_VETO_LOG_PATH, {
@@ -7612,6 +7716,15 @@ class DashboardState:
         except Exception as e:
             await self._sm_mark(t, "skipped", f"Skipped -- couldn't read buying power ({e})")
             return False
+        # GitHub #169 (2026-12-02): longs still held + every short + this one stay under the gross cap.
+        long_value = sum(float(pp.shares) * float(pp.current_price) for pp in self.portfolio.positions.values())
+        short_value = float(getattr(self.portfolio, "short_liability", 0.0) or 0.0)
+        equity = float(self.portfolio.total_value)
+        if not smir.gross_exposure_ok(long_value, short_value, qty * price, equity, cfg.max_gross_exposure_pct):
+            await self._sm_mark(t, "skipped", f"Skipped -- longs ${long_value:,.0f} + shorts ${short_value:,.0f} + "
+                                f"this ${qty * price:,.0f} would pass {cfg.max_gross_exposure_pct:g}% of equity "
+                                f"(${equity:,.0f})")
+            return False
 
         import uuid as _uuid
         self._short_opening.add(t)
@@ -7622,16 +7735,31 @@ class DashboardState:
                 client_order_id=f"short-open-{t}-{_uuid.uuid4().hex[:8]}"))
             # 2026-12-01: cfg.fill_wait_seconds (90) -- 30 s wasn't enough for Alpaca paper near the open
             final = await self._short_wait_terminal(order.broker_order_id, cfg.fill_wait_seconds)
-            if final is not None and final.status not in (OrderStatus.FILLED, OrderStatus.CANCELLED,
-                                                          OrderStatus.REJECTED, OrderStatus.EXPIRED):
-                await broker.cancel_order(order.broker_order_id)
+            terminal = (OrderStatus.FILLED, OrderStatus.CANCELLED, OrderStatus.REJECTED, OrderStatus.EXPIRED)
+            if final is None or final.status not in terminal:
+                # GitHub #174 (2026-12-02): cancel even when the status couldn't be read -- an unread order can
+                # still fill, and dropping it left a short with no book entry and no stop.
+                try:
+                    await broker.cancel_order(order.broker_order_id)
+                except Exception:
+                    pass
                 final = await self._short_wait_terminal(order.broker_order_id, 15)
             filled = int(round(float(getattr(final, "filled_quantity", 0) or 0)))
-            if final is None or filled <= 0:
+            if final is None or final.status not in terminal:
+                # Still unconfirmed: the position itself is the answer (only this order can have shorted it).
+                try:
+                    pos = await broker.get_position(t)
+                except Exception as e:
+                    await self._sm_mark(t, "skipped", f"Short order unconfirmed ({getattr(final, 'status', None)}) "
+                                        f"and the position couldn't be read ({e}) -- the accidental-short check "
+                                        f"catches anything it opened", "error")
+                    return False
+                filled = int(round(abs(float(pos["shares"])))) if pos and float(pos.get("shares", 0)) < 0 else 0
+            if filled <= 0:
                 await self._sm_mark(t, "skipped", f"Short order not filled ({getattr(final, 'status', None)})", "error")
                 return False
             await self._short_resync_value()
-            entry = float(final.filled_price or price)
+            entry = float(getattr(final, "filled_price", None) or price)
             stop = smir.short_stop_price(entry, snap.atr, snap.close, cfg)
             self._short_book[t] = {
                 "qty": filled, "entry_price": entry, "entry_date": today, "signal_date": snap.date,
@@ -7663,11 +7791,19 @@ class DashboardState:
         finally:
             self._short_opening.discard(t)
 
+    def _ticker_is_short(self, t: str) -> bool:
+        """GitHub #178 (2026-12-02): the one "is this stock shorted?" check every buy path asks (manual buy, the dip-
+        buyer, the old On Deck promotion, the legacy rebuy). Alpaca rejects a buy against a short or quietly covers
+        part of it behind the short book's back."""
+        return t in self._short_book or t in self._short_opening
+
     async def _short_place_stop(self, t: str) -> bool:
         """A GTC BUY STOP for the whole short (Alpaca: GTC allowed for whole-share stops)."""
         b = self._short_book.get(t)
         if not b:
             return False
+        if b.get("cover_order_id"):
+            return False      # a buy-back's state is unconfirmed: the monitor settles it before any stop goes in
         import uuid as _uuid
         try:
             stop_px = smir.effective_stop(b)      # the hard stop or the trail, whichever is lower
@@ -7729,6 +7865,8 @@ class DashboardState:
         market buy for exactly the short qty, confirmed by the order's own status."""
         if t in self._short_covering or t not in self._short_book:
             return False
+        if self._short_book[t].get("cover_order_id"):
+            return False      # an earlier buy-back is still unconfirmed: the monitor settles it first
         self._short_covering.add(t)
         broker = self.order_manager.broker
         import uuid as _uuid
@@ -7745,9 +7883,21 @@ class DashboardState:
                     await self._sm_log(f"Cover deferred -- the buy stop hasn't confirmed cancelled "
                                        f"({getattr(st, 'status', None)})", "warning", ticker=t)
                     return False
+                part0 = int(round(float(getattr(st, "filled_quantity", 0) or 0)))
+                if part0 > 0 and getattr(st, "filled_price", None):
+                    # The stop had filled part of the short before the cancel landed: those shares are covered.
+                    await self._short_record_partial(t, st.filled_price, part0, "buy stop filled")
+                    b["qty"] = max(0, int(b["qty"]) - part0)
                 b["stop_order_id"] = None
                 await asyncio.to_thread(_save_short_mirror_book, dict(self._short_book))
-            pos = await broker.get_position(t)
+            try:
+                pos = await broker.get_position(t)
+            except Exception as e:
+                # GitHub #170 (2026-12-02): "couldn't ask" is not "flat" -- never book a close on a failed read.
+                await self._sm_log(f"Couldn't read the {t} position ({e}) -- putting the buy stop back; the next "
+                                   f"check retries", "error", ticker=t)
+                await self._short_place_stop(t)
+                return False
             if pos is None or float(pos.get("shares", 0)) >= 0:
                 await self._short_record_close(t, None, b["qty"], f"{reason} -- already flat at the broker")
                 return True
@@ -7760,15 +7910,37 @@ class DashboardState:
             if final is not None and final.status == OrderStatus.FILLED:
                 await self._short_record_close(t, final.filled_price, final.filled_quantity, reason)
                 return True
-            if final is not None and final.status not in (OrderStatus.CANCELLED, OrderStatus.REJECTED,
-                                                          OrderStatus.EXPIRED):
-                await broker.cancel_order(order.broker_order_id)
+            if final is None or final.status not in (OrderStatus.CANCELLED, OrderStatus.REJECTED,
+                                                     OrderStatus.EXPIRED):
+                try:
+                    await broker.cancel_order(order.broker_order_id)
+                except Exception:
+                    pass
                 final = await self._short_wait_terminal(order.broker_order_id, 15)
                 if final is not None and final.status == OrderStatus.FILLED:
                     await self._short_record_close(t, final.filled_price, final.filled_quantity, reason)
                     return True
+            if final is None or final.status not in (OrderStatus.CANCELLED, OrderStatus.REJECTED,
+                                                     OrderStatus.EXPIRED):
+                # 2026-12-02 review: the buy-back's state couldn't be confirmed. A stop placed now could sit beside a
+                # still-live market buy and turn the short into a long. Park it; the monitor resolves it first.
+                b["cover_order_id"] = order.broker_order_id
+                await asyncio.to_thread(_save_short_mirror_book, dict(self._short_book))
+                await self._sm_log(f"Couldn't confirm the buy-back order ({getattr(final, 'status', None)}) -- no "
+                                   f"second buy order goes in; the next check settles it first", "error", ticker=t)
+                return False
             # Not covered: whatever is still short gets its stop back; the next tick retries.
-            pos = await broker.get_position(t)
+            try:
+                pos = await broker.get_position(t)
+            except Exception as e:
+                part = int(round(float(getattr(final, "filled_quantity", 0) or 0)))
+                if 0 < part < qty and getattr(final, "filled_price", None):
+                    await self._short_record_partial(t, final.filled_price, part, reason)
+                    b["qty"] = max(0, qty - part)
+                await self._sm_log(f"Couldn't read the {t} position ({e}) -- putting the buy stop back for "
+                                   f"{int(b['qty'])} shares; the next check retries", "error", ticker=t)
+                await self._short_place_stop(t)
+                return False
             if pos is None or float(pos.get("shares", 0)) >= 0:
                 await self._short_record_close(t, getattr(final, "filled_price", None), b["qty"], reason)
                 return True
@@ -7819,22 +7991,92 @@ class DashboardState:
             return True, ""
         return False, f"{t} wasn't bought back (see the AI log) -- its stop is still in place"
 
+    async def _short_find_cover_price(self, t: str, b: dict):
+        """GitHub #173: a short that went flat some other way (a manual cover at Alpaca, a missed fill) -- the price of
+        the latest filled buy of it since the short opened, or None (the record then says P&L unknown)."""
+        try:
+            orders = await self.order_manager.broker.get_closed_orders([t])
+        except Exception:
+            return None
+        since = str(b.get("at") or "")
+        buys = [o for o in orders if o.get("symbol") == t and str(o.get("side", "")).lower().endswith("buy")
+                and o.get("filled_avg_price") and str(o.get("filled_at") or "") >= since[:10]]
+        buys.sort(key=lambda o: str(o.get("filled_at") or ""))
+        return buys[-1]["filled_avg_price"] if buys else None
+
+    async def _short_peak_from_snapshot(self, before: list[dict]) -> None:
+        """GitHub #181 (2026-12-02): the peak used to stay frozen the whole time any short was open (up to 20
+        sessions). Here cash is read between two positions reads; only when no share count changed across them and
+        the bot's long book matches Alpaca's does the peak ratchet, so a half-updated value can't set a phantom
+        peak. Skipped while a short order is in flight."""
+        if self._short_opening or self._short_covering or getattr(self.portfolio, "_rotation_in_progress", False):
+            return
+        broker = self.order_manager.broker
+        try:
+            cash = (await broker.get_account()).cash
+            after = await broker.get_positions()
+        except Exception:
+            return
+
+        def counts(ps):
+            return {p["ticker"]: round(float(p.get("shares", 0) or 0), 6) for p in ps}
+
+        a = counts(after)
+        longs_local = {t: round(float(pos.shares), 6) for t, pos in self.portfolio.positions.items()}
+        if counts(before) != a or {t: q for t, q in a.items() if q > 0} != longs_local or not is_usable_price(cash):
+            return
+        self.portfolio.short_liability = smir.short_liability(after)
+        self.portfolio.cash = cash
+        tv = self.portfolio.total_value
+        if is_usable_price(tv) and tv > self.portfolio.peak_value:
+            self.portfolio.peak_value = tv
+
     async def _short_cover_unknown(self, t: str) -> None:
         """The accidental-short guard's cover: a short the mirror never opened (e.g. a
-        long-side double sell once shorting is on). Market buy back exactly what's short."""
+        long-side double sell once shorting is on). Market buy back exactly what's short.
+        2026-12-02 review: it used to send a market buy, wait 30 s and never cancel, and the guard fired again
+        every tick -- a slow fill (the open) stacked a second buy and could flip the short to a long. Now: never
+        while a buy order for the stock is open at Alpaca, 90 s to fill, then cancel and confirm."""
         import uuid as _uuid
-        broker = self.order_manager.broker
-        pos = await broker.get_position(t)
-        if pos is None or float(pos.get("shares", 0)) >= 0:
+        if t in self._short_covering:
             return
-        qty = abs(float(pos["shares"]))
-        order = await broker.submit_order(_BrokerOrder(
-            ticker=t, side=_OrderSide.BUY, order_type=_OrderType.MARKET, quantity=qty,
-            client_order_id=f"short-guard-{t}-{_uuid.uuid4().hex[:8]}"))
-        final = await self._short_wait_terminal(order.broker_order_id, 30)
-        await self._sm_log(f"Accidental-short guard: bought back {qty:g} shares "
-                           f"({getattr(final, 'status', None)}, ${getattr(final, 'filled_price', None)})",
-                           "error", ticker=t)
+        self._short_covering.add(t)
+        broker = self.order_manager.broker
+        try:
+            try:
+                open_orders = await broker.get_open_orders()
+                pos = await broker.get_position(t)
+            except Exception as e:
+                await self._sm_log(f"Accidental-short guard: couldn't read Alpaca ({e}) -- retrying next check",
+                                   "warning", ticker=t, once_key=f"unknown-read-{t}")
+                return
+            if any(o["ticker"] == t and str(o.get("side", "")).lower().endswith("buy") for o in open_orders):
+                await self._sm_log("Accidental-short guard: a buy order for it is already open at Alpaca -- not "
+                                   "sending another", "warning", ticker=t, once_key=f"unknown-open-{t}")
+                return
+            if pos is None or float(pos.get("shares", 0)) >= 0:
+                return
+            qty = abs(float(pos["shares"]))
+            order = await broker.submit_order(_BrokerOrder(
+                ticker=t, side=_OrderSide.BUY, order_type=_OrderType.MARKET, quantity=qty,
+                client_order_id=f"short-guard-{t}-{_uuid.uuid4().hex[:8]}"))
+            final = await self._short_wait_terminal(order.broker_order_id, smir.COVER_WAIT_S)
+            if final is None or final.status not in (OrderStatus.FILLED, OrderStatus.CANCELLED,
+                                                     OrderStatus.REJECTED, OrderStatus.EXPIRED):
+                try:
+                    await broker.cancel_order(order.broker_order_id)
+                except Exception:
+                    pass
+                final = await self._short_wait_terminal(order.broker_order_id, 15)
+            got = float(getattr(final, "filled_quantity", 0) or 0)
+            px = getattr(final, "filled_price", None)
+            await self._sm_log(f"Accidental-short guard: bought back {got:g} of {qty:g} shares"
+                               + (f" @ ${float(px):.2f}" if px else "")
+                               + f" ({getattr(final, 'status', None)})"
+                               + ("" if got >= qty else " -- the next check retries the rest"),
+                               "error", ticker=t)
+        finally:
+            self._short_covering.discard(t)
 
     async def _short_monitor(self, sessions: list[dict], today: str, hhmm: str) -> None:
         """Every tick: reconcile the short book with Alpaca, keep a resting buy stop under every
@@ -7873,9 +8115,11 @@ class DashboardState:
 
         if not self._short_book:
             return
-        # A resting buy stop can fill at any moment; keep the peak from ratcheting on a
-        # half-updated value while shorts are open (the 20% halt stays honest).
+        # A resting buy stop can fill at any moment; keep the general update_peak() from ratcheting on a
+        # half-updated value while shorts are open (the 20% halt stays honest). GitHub #181: the peak still
+        # ratchets here, from cash and positions read back to back with nothing changing in between.
         self._short_hold_peak()
+        await self._short_peak_from_snapshot(positions)
         try:
             open_orders = await broker.get_open_orders()
             open_ids = {o["order_id"] for o in open_orders}
@@ -7885,6 +8129,28 @@ class DashboardState:
         for t, b in list(self._short_book.items()):
             if t in self._short_covering or t in self._short_opening:
                 continue
+            coid = b.get("cover_order_id")
+            if coid:
+                # A buy-back whose state couldn't be confirmed (2026-12-02 review): settle it before anything else
+                # can put another buy order in for this short.
+                try:
+                    cst = await broker.get_order_status(coid)
+                except Exception:
+                    continue
+                if cst.status == OrderStatus.FILLED:
+                    await self._short_record_close(t, cst.filled_price, cst.filled_quantity, "bought back")
+                    continue
+                if cst.status not in (OrderStatus.CANCELLED, OrderStatus.EXPIRED, OrderStatus.REJECTED):
+                    try:
+                        await broker.cancel_order(coid)
+                    except Exception:
+                        pass
+                    continue          # the next check confirms the cancel
+                cpart = int(round(float(cst.filled_quantity or 0)))
+                if cpart > 0 and cst.filled_price:
+                    await self._short_record_partial(t, cst.filled_price, cpart, "bought back")
+                b.pop("cover_order_id", None)
+                changed = True
             p = shorts.get(t)
             if p is None:
                 try:
@@ -7893,15 +8159,40 @@ class DashboardState:
                     age = 999
                 if age < 90:
                     continue      # just opened -- the positions endpoint may lag a moment
+                # GitHub #173 (2026-12-02): one positions read without the short isn't proof it closed. Ask for the
+                # position itself; only Alpaca's "no position" (404) counts, and a read error waits for next check.
+                try:
+                    pos1 = await broker.get_position(t)
+                except Exception:
+                    continue
+                if pos1 is not None and float(pos1.get("shares", 0)) < 0:
+                    continue
+                self._short_hold_peak()
                 price, q, why = None, b["qty"], "position closed at the broker"
                 sid = b.get("stop_order_id")
                 if sid:
+                    st = None
                     try:
                         st = await broker.get_order_status(sid)
-                        if st.status == OrderStatus.FILLED:
-                            price, q, why = st.filled_price, st.filled_quantity, "buy stop filled"
                     except Exception:
                         pass
+                    if st is None or st.status != OrderStatus.FILLED:
+                        # Closed some other way: its buy stop must not stay alive (it could open a long later).
+                        try:
+                            await broker.cancel_order(sid)
+                        except Exception:
+                            pass
+                        st = await self._short_wait_terminal(sid, 10)
+                    if st is not None and st.status == OrderStatus.FILLED:
+                        price, q, why = st.filled_price, st.filled_quantity, "buy stop filled"
+                    elif st is None or st.status not in (OrderStatus.CANCELLED, OrderStatus.EXPIRED,
+                                                         OrderStatus.REJECTED):
+                        await self._sm_log(f"Flat at Alpaca, but its buy stop hasn't confirmed cancelled "
+                                           f"({getattr(st, 'status', None)}) -- retrying next check", "error",
+                                           ticker=t, once_key=f"flat-stop-{t}")
+                        continue
+                if price is None:
+                    price = await self._short_find_cover_price(t, b)
                 await self._short_record_close(t, price, q, why)
                 continue
             b["last_price"] = float(p.get("current_price") or b.get("last_price") or 0.0)
@@ -7923,12 +8214,27 @@ class DashboardState:
                     continue
             if real_qty != int(b["qty"]):
                 await self._sm_log(f"Share count {int(b['qty'])} -> {real_qty} at the broker -- resizing the stop",
-                                   "warning", ticker=t)
-                b["qty"] = real_qty
+                                   "warning", ticker=t, once_key=f"resize-{t}-{int(b['qty'])}-{real_qty}")
+                self._short_hold_peak()
                 if b.get("stop_order_id"):
-                    await broker.cancel_order(b["stop_order_id"])
-                    await self._short_wait_terminal(b["stop_order_id"], 10)
+                    # GitHub #168 (2026-12-02): only drop the old stop once Alpaca confirms it cancelled. A second
+                    # buy stop beside a live first one covers the short and then opens a long.
+                    old_sid = b["stop_order_id"]
+                    try:
+                        await broker.cancel_order(old_sid)
+                    except Exception:
+                        pass
+                    rst = await self._short_wait_terminal(old_sid, 10)
+                    if rst is not None and rst.status == OrderStatus.FILLED:
+                        continue      # it filled first: the position read drops it next tick
+                    if rst is None or rst.status not in (OrderStatus.CANCELLED, OrderStatus.EXPIRED,
+                                                         OrderStatus.REJECTED):
+                        await self._sm_log(f"Resize waits -- the old buy stop hasn't confirmed cancelled "
+                                           f"({getattr(rst, 'status', None)}); retrying next check", "warning",
+                                           ticker=t, once_key=f"resize-wait-{t}-{real_qty}")
+                        continue
                     b["stop_order_id"] = None
+                b["qty"] = real_qty
             # exit_mode "tighten" (2026-11-28, owner: "like in aidaytrading", "live every minute"):
             # in regular hours the lowest price since the short follows the live price and the
             # trail tightens (smir.short_tighten_trail_price -- AIDayTrading's math). Only DOWN, by
@@ -8000,10 +8306,24 @@ class DashboardState:
                                            f" bought back if the price is over it",
                                            "warning", ticker=t, once_key=f"refused-{t}-{refused_key}")
                     else:
-                        await broker.cancel_order(sid)
+                        try:
+                            await broker.cancel_order(sid)
+                        except Exception:
+                            pass
                         st = await self._short_wait_terminal(sid, 10)
                         if st is not None and st.status == OrderStatus.FILLED:
                             continue          # it filled first: the position read drops it next tick
+                        if st is None or st.status not in (OrderStatus.CANCELLED, OrderStatus.EXPIRED,
+                                                           OrderStatus.REJECTED):
+                            # GitHub #168 (2026-12-02): never place a second stop beside an unconfirmed first one.
+                            await self._sm_log(f"Moving the buy stop waits -- the old one hasn't confirmed cancelled "
+                                               f"({getattr(st, 'status', None)}); retrying next check", "warning",
+                                               ticker=t, once_key=f"move-wait-{t}-{refused_key}")
+                            continue
+                        mpart = int(round(float(getattr(st, "filled_quantity", 0) or 0)))
+                        if mpart > 0 and getattr(st, "filled_price", None):
+                            await self._short_record_partial(t, st.filled_price, mpart, "buy stop filled")
+                            b["qty"] = max(0, int(b["qty"]) - mpart)
                         b["stop_order_id"] = None
                         if not await self._short_place_stop(t) and regular:
                             await self._short_cover(t, "the trailing buy stop could not be placed")
@@ -8011,10 +8331,24 @@ class DashboardState:
             if sid:
                 try:
                     st = await broker.get_order_status(sid)
-                    if st.status == OrderStatus.FILLED:
-                        continue          # the position read above will drop it next tick
                 except Exception:
-                    pass
+                    continue          # couldn't read it: never place a second stop on a guess (GitHub #168)
+                if st.status == OrderStatus.FILLED:
+                    continue          # the position read above will drop it next tick
+                if st.status not in (OrderStatus.CANCELLED, OrderStatus.EXPIRED, OrderStatus.REJECTED):
+                    # Still live (the open-orders read missed it, or it was replaced and the new id was lost):
+                    # adopt the resting buy stop if there is one, otherwise leave it and look again next check.
+                    adopt = next((o for o in open_orders if o["ticker"] == t
+                                  and str(o.get("side", "")).lower().endswith("buy")
+                                  and "stop" in str(o.get("type", "")).lower()), None)
+                    if adopt:
+                        b["stop_order_id"] = adopt["order_id"]
+                        changed = True
+                    continue
+                spart = int(round(float(st.filled_quantity or 0)))
+                if spart > 0 and st.filled_price:
+                    await self._short_record_partial(t, st.filled_price, spart, "buy stop filled")
+                    b["qty"] = max(0, int(b["qty"]) - spart)
                 b["stop_order_id"] = None
             if regular and b["last_price"] >= want_px:
                 await self._short_cover(t, f"price ${b['last_price']:.2f} is at or over the stop "
@@ -8201,12 +8535,15 @@ class DashboardState:
         cached = self._stress_dip_calendar
         if cached.get("key") == key and cached.get("sessions"):
             return cached["sessions"]
-        api = getattr(getattr(self.order_manager, "broker", None), "api", None)
+        _broker = getattr(self.order_manager, "broker", None)
+        api = getattr(_broker, "api", None)
         if api is None:
             return []
         today = self._now_et().date()
-        cal = await asyncio.to_thread(api.get_calendar, (today - timedelta(days=21)).isoformat(),
-                                      (today + timedelta(days=7)).isoformat())
+        _start, _end = (today - timedelta(days=21)).isoformat(), (today + timedelta(days=7)).isoformat()
+        # GitHub #184: through the broker's 429 retry wrapper when it has one.
+        cal = (await _broker.get_calendar(_start, _end) if hasattr(_broker, "get_calendar")
+               else await asyncio.to_thread(api.get_calendar, _start, _end))
         sessions = []
         for c in cal or []:
             raw = c if isinstance(c, dict) else (getattr(c, "_raw", None) or {})
@@ -8276,7 +8613,9 @@ class DashboardState:
             await asyncio.sleep(30)
             try:
                 cfg = self._stress_dip_cfg()
-                if not cfg.enabled or self.stopped:
+                # GitHub #177 (2026-12-02): "enabled" stops NEW buys only (as the Short Mirror's switch does).
+                # Positions it already holds keep their trail raises, the trail-breach sell and the time exit.
+                if self.stopped or (not cfg.enabled and not self._stress_dip_book):
                     continue
                 if self._stress_dip_prune_book():
                     await asyncio.to_thread(_save_stress_dip_book, dict(self._stress_dip_book))
@@ -8294,7 +8633,7 @@ class DashboardState:
                 # 1) Signals for the newest final session.
                 want = sdip.last_completed_session(sessions, today, hhmm)
                 # A new session's close, or (2026-12-01) a list built under other rules / by an older version.
-                if (want and (self._stress_dip_state.get("signal_date") != want
+                if (cfg.enabled and want and (self._stress_dip_state.get("signal_date") != want
                               or sdip.rules_changed(self._stress_dip_state, sdip.signal_rules(cfg, self._trend_cfg(), "long")))
                         and not self._stress_dip_refresh_in_progress
                         and (self._stress_dip_refresh_retry_at is None
@@ -8302,7 +8641,7 @@ class DashboardState:
                     asyncio.create_task(self._stress_dip_refresh_signals(want))
 
                 # 2) Entries right after the open, once per session.
-                if (sdip.entry_window_open(sessions, today, hhmm, cfg)
+                if (cfg.enabled and sdip.entry_window_open(sessions, today, hhmm, cfg)
                         and self._stress_dip_state.get("entries_done_date") != today
                         and not self.paused):
                     prev = sdip.prior_session_date(sessions, today)
@@ -8453,7 +8792,7 @@ class DashboardState:
                 break
             t = c["ticker"]
             if (t in self.portfolio.positions or t in self._stress_dip_book
-                    or t in self._pending_buy_reservations or t in self._short_book):
+                    or t in self._pending_buy_reservations or self._ticker_is_short(t)):
                 continue
             try:
                 if await self._stress_dip_try_buy(c, vix, cfg, today):
@@ -8521,7 +8860,7 @@ class DashboardState:
         prompt = sdip.build_veto_prompt(
             today=today, ticker=t, company=facts.get("company") or t, price=price, snap=snap,
             vix_close=float(vix), stop_pct=stop_pct, earnings_date=facts.get("earnings_date", ""),
-            headlines=headlines, max_hold=cfg.max_hold_sessions)
+            headlines=headlines, max_hold=sdip.max_hold(cfg), exit_mode=cfg.exit_mode)
         text = await self.research_engine.ask_stress_dip_veto(t, prompt)
         verdict = sdip.parse_veto_response(text or "")
         asyncio.create_task(asyncio.to_thread(_append_stress_dip_veto_log, {
@@ -8728,8 +9067,11 @@ class DashboardState:
             await self.portfolio._save_position(pos)
             raised = True
             gain = 100.0 * (best / float(pos.entry_price) - 1)
+            # GitHub #184: the broker stop is max(hard stop, trail) -- say so when the trail is still under it.
+            under = (f" -- still under the hard stop ${float(pos.stop_loss):.2f}, so the broker stop stays there"
+                     if is_usable_price(pos.stop_loss) and new <= float(pos.stop_loss) else "")
             await self._sd_log(f"Trail tightened to ${new:.2f}{'' if not old else f' (was ${old:.2f})'} -- best "
-                               f"${best:.2f} ({gain:+.1f}%)", "success", ticker=t)
+                               f"${best:.2f} ({gain:+.1f}%){under}", "success", ticker=t)
         if dirty:
             await asyncio.to_thread(_save_stress_dip_book, dict(self._stress_dip_book))
         if raised and self.order_manager and self._exit_order_maintenance_window_open():
@@ -8855,7 +9197,7 @@ class DashboardState:
         nm["no_dip_failed_at_pct_gain"] and nm["no_dip_failed_at_up_count"] are refreshed to
         their current values, same idea as promotion_failed_low but keyed on either measure
         growing further past that point rather than a new low forming."""
-        if ticker in self.portfolio.positions:
+        if ticker in self.portfolio.positions or self._ticker_is_short(ticker):
             return
         bought = False
         reserved_amount = 0.0
@@ -11936,11 +12278,11 @@ async def settings_page():
             _env_keys[k.strip()] = v.strip().strip('"').strip("'")
     _paper_url = "https://paper-api.alpaca.markets"
     api_keys = {
-        "ANTHROPIC_API_KEY":  {"label": "Anthropic API Key",  "value": _env_keys.get("ANTHROPIC_API_KEY", ""),  "is_set": bool(_env_keys.get("ANTHROPIC_API_KEY"))},
-        "ALPACA_API_KEY":     {"label": "Alpaca API Key",     "value": _env_keys.get("ALPACA_API_KEY", ""),     "is_set": bool(_env_keys.get("ALPACA_API_KEY"))},
-        "ALPACA_BASE_URL":    {"label": "Alpaca Base URL",    "value": _env_keys.get("ALPACA_BASE_URL", _paper_url), "is_set": bool(_env_keys.get("ALPACA_BASE_URL"))},
-        "FINNHUB_API_KEY":    {"label": "Finnhub API Key",    "value": _env_keys.get("FINNHUB_API_KEY", ""),    "is_set": bool(_env_keys.get("FINNHUB_API_KEY"))},
-        "NEWSAPI_API_KEY":    {"label": "NewsAPI Key",        "value": _env_keys.get("NEWSAPI_API_KEY", ""),    "is_set": bool(_env_keys.get("NEWSAPI_API_KEY"))},
+        "ANTHROPIC_API_KEY":  {"label": "Anthropic API Key",  "value": _mask_key("ANTHROPIC_API_KEY", _env_keys.get("ANTHROPIC_API_KEY", "")),  "is_set": bool(_env_keys.get("ANTHROPIC_API_KEY"))},
+        "ALPACA_API_KEY":     {"label": "Alpaca API Key",     "value": _mask_key("ALPACA_API_KEY", _env_keys.get("ALPACA_API_KEY", "")),     "is_set": bool(_env_keys.get("ALPACA_API_KEY"))},
+        "ALPACA_BASE_URL":    {"label": "Alpaca Base URL",    "value": _mask_key("ALPACA_BASE_URL", _env_keys.get("ALPACA_BASE_URL", _paper_url)), "is_set": bool(_env_keys.get("ALPACA_BASE_URL"))},
+        "FINNHUB_API_KEY":    {"label": "Finnhub API Key",    "value": _mask_key("FINNHUB_API_KEY", _env_keys.get("FINNHUB_API_KEY", "")),    "is_set": bool(_env_keys.get("FINNHUB_API_KEY"))},
+        "NEWSAPI_API_KEY":    {"label": "NewsAPI Key",        "value": _mask_key("NEWSAPI_API_KEY", _env_keys.get("NEWSAPI_API_KEY", "")),    "is_set": bool(_env_keys.get("NEWSAPI_API_KEY"))},
     }
 
     # Render Jinja2-style template
@@ -14596,7 +14938,7 @@ async def get_keys_masked():
             keys[k] = v
     result = {}
     for k in ["ANTHROPIC_API_KEY", "ALPACA_API_KEY", "ALPACA_SECRET_KEY", "ALPACA_BASE_URL", "FINNHUB_API_KEY", "NEWSAPI_API_KEY"]:
-        result[k] = keys.get(k, "")
+        result[k] = _mask_key(k, keys.get(k, ""))      # GitHub #172: never the secret itself
     return result
 
 
@@ -14614,11 +14956,17 @@ async def save_keys(payload: dict):
             lines.append(line)
 
     allowed = {"ANTHROPIC_API_KEY", "ALPACA_API_KEY", "ALPACA_SECRET_KEY", "ALPACA_BASE_URL", "FINNHUB_API_KEY", "NEWSAPI_API_KEY"}
+    # GitHub #183 (2026-12-02): every value is one line with no spaces, checked before anything is written -- a
+    # newline would add arbitrary extra lines to .env.
+    for k, v in payload.items():
+        if k in allowed and str(v).strip() and not _key_value_ok(str(v).strip()):
+            return JSONResponse({"status": "error", "error": f"{k}: a key can't contain spaces or line breaks"},
+                                status_code=400)
     changed: set[str] = set()
     for k, v in payload.items():
         if k not in allowed:
             continue
-        v = v.strip()
+        v = str(v).strip()
         if not v:
             continue
         new_line = f"{k}={v}"
@@ -14672,6 +15020,12 @@ async def save_keys(payload: dict):
                     "now in use (%s) — trusting the endpoint: paper=%s",
                     broker.paper, base_url, _effective_paper)
                 broker.paper = _effective_paper
+            # GitHub #183: the live fill stream keeps the credentials it started with. Orders and polling use the
+            # new keys at once; say plainly that the stream needs a restart.
+            _ke = state.add_ai_log("SYSTEM", "SYSTEM", "Alpaca keys changed: orders and the 10 s checks use the "
+                                   "new keys now; restart the bot so the live fill stream uses them too",
+                                   "warning")
+            await state.broadcast({"type": "ai_log", "entry": _ke})
 
     if "FINNHUB_API_KEY" in changed:
         state.market_data.finnhub_key = os.environ["FINNHUB_API_KEY"]
