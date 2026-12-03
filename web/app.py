@@ -1609,10 +1609,21 @@ def _append_short_mirror_jsonl(path: Path, rec: dict) -> None:
         logger.warning("Failed to append %s: %s", path, e)
 
 
+# 2026-12-03: one yf.download at a time. yfinance keeps a download's results in ONE module-level dict that every
+# call empties first and then waits on (no timeout) until it is full, so two downloads in two threads wreck each
+# other: 12-02 16:30 the dip-buyer's evening download hung for 15 h, 12-03 07:17 both refreshes got ~10% of stocks.
+# A caller waits at most _YF_DOWNLOAD_LOCK_WAIT_S for the lock (a chunk takes seconds; ~4 min if Yahoo times out every
+# stock), then that try fails -- a download that never returned must not freeze the loops' inline trail downloads.
+_YF_DOWNLOAD_LOCK = threading.Lock()
+_YF_DOWNLOAD_LOCK_WAIT_S = 600
+
+
 def _sd_download_rows(tickers: list[str], period: str, chunk: int = 100):
     """Yields (ticker, rows) from Yahoo daily bars (split/dividend adjusted, the same basis
     as the research), rows oldest first as {date, open, high, low, close, volume}.
-    Synchronous -- run it in a thread. A failed chunk is retried twice, then skipped."""
+    Synchronous -- run it in a thread. A failed chunk is retried twice, then skipped.
+    Each chunk holds `_YF_DOWNLOAD_LOCK` for its download only, so another loop's short
+    download can run between two chunks of a long one."""
     import pandas as pd
     import yfinance as yf
     for i in range(0, len(tickers), chunk):
@@ -1621,8 +1632,13 @@ def _sd_download_rows(tickers: list[str], period: str, chunk: int = 100):
         df = None
         for attempt in range(3):
             try:
-                df = yf.download(ysyms, period=period, interval="1d", auto_adjust=True,
-                                 group_by="ticker", threads=True, progress=False)
+                if not _YF_DOWNLOAD_LOCK.acquire(timeout=_YF_DOWNLOAD_LOCK_WAIT_S):
+                    raise TimeoutError(f"another Yahoo download still running after {_YF_DOWNLOAD_LOCK_WAIT_S}s")
+                try:
+                    df = yf.download(ysyms, period=period, interval="1d", auto_adjust=True,
+                                     group_by="ticker", threads=True, progress=False)
+                finally:
+                    _YF_DOWNLOAD_LOCK.release()
                 break
             except Exception as e:
                 logger.warning("Dip-buyer daily-bar download failed (chunk %d, try %d): %s",
