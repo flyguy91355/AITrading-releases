@@ -139,6 +139,7 @@ from src.execution.order_manager import OrderManager, _is_regular_trading_hours
 from src.execution.broker import OrderStatus
 from src.execution.broker import Order as _BrokerOrder, OrderSide as _OrderSide, OrderType as _OrderType
 from src.reporting.trade_logger import TradeLogger
+from src.reporting import daily_report as dreport
 from src.utils.watchlist_manager import WatchlistManager
 from src.data.stock_universe import get_universe
 from src.analytics.composition_benchmark import weighted_daily_return, is_usable_price
@@ -9953,67 +9954,38 @@ class DashboardState:
                     except Exception:
                         continue
 
+            # Short Mirror trades (2026-12-04) never reach the long trade log above -- they have their own.
+            try:
+                short_lines = _SHORT_MIRROR_TRADES_PATH.read_text(encoding="utf-8").splitlines()
+            except OSError:
+                short_lines = []
+            tz = ZoneInfo(self.config.get("research", {}).get("market_timezone", "America/New_York"))
+            short_trades = dreport.short_trades_on(short_lines, today_str, tz)
+
             import sqlite3 as _sqlite3
             with _sqlite3.connect(self._log_db_path, timeout=_SQLITE_TIMEOUT_SECS) as conn:
+                # Newest first, then put back in order: on a busy day the report keeps the latest lines (where
+                # a warning's resolution is). Which lines count as notable is dreport.notable_log_lines: errors,
+                # warnings and confirmations ('buy'/'sell' added 2026-07-22 -- the real fill lines use them, and
+                # without them the recap quoted GEN's stale "pending fill"), plus every dip-buyer and short-mirror
+                # line (2026-12-04 -- it saw XRAY's 08:00 "keeping the current stop" warning but not the 08:20
+                # info line that moved the stop).
                 rows = conn.execute(
                     "SELECT timestamp, ticker, phase, content, level FROM ai_log "
                     "WHERE date(created_at) = date('now', 'localtime') "
-                    # 'buy'/'sell' added (2026-07-22) -- the actual trade-fill confirmation
-                    # log lines (e.g. "Position closed at broker — stop/TP filled...") use
-                    # these levels for dashboard color-coding, not 'success'. The old filter
-                    # silently excluded them, so the recap could only ever see an earlier
-                    # "pending fill" (level='warning') entry for a trade and never its real
-                    # resolution -- confirmed live 2026-07-22 when GEN's recap line quoted
-                    # a stale "pending fill" status hours after it had actually filled.
-                    "AND level IN ('error', 'warning', 'success', 'buy', 'sell') "
-                    "ORDER BY id ASC LIMIT 200"
-                ).fetchall()
-            notable = [
-                f"{r[0]} {r[1]} {r[2]} ({r[4]}): {r[3]}" for r in rows
-                if "Quick screen passed" not in r[3] and not r[3].startswith("Not added")
-            ][:80]
+                    "ORDER BY id DESC LIMIT 3000"
+                ).fetchall()[::-1]
+            notable, notable_total = dreport.notable_log_lines(rows)
 
-            total_value = self.portfolio.cash + sum(
-                p.shares * p.current_price for p in self.portfolio.positions.values()
-            )
-            day_start = self.portfolio.day_start_value
-            day_pnl = total_value - day_start if day_start else 0.0
-            day_pnl_pct = (day_pnl / day_start * 100) if day_start else 0.0
-
-            trades_summary = "\n".join(
-                f"- {t.get('signal')} {t.get('ticker')} — {t.get('shares')} sh @ "
-                f"${t.get('entry_price', 0):.2f}"
-                for t in trades
-            ) or "No trades executed today."
-
-            log_summary = "\n".join(notable) or "No notable errors or warnings."
-
-            prompt = f"""Summarize today's automated stock trading activity in 3-5 sentences, \
-plain English, for a push notification. Be concise and flag anything that looks wrong or \
-needs attention.
-
-DATE: {today_str}
-PORTFOLIO: ${total_value:,.2f} total, day P&L ${day_pnl:+,.2f} ({day_pnl_pct:+.1f}%), \
-{len(self.portfolio.positions)} open positions
-
-TRADES EXECUTED TODAY:
-{trades_summary}
-
-NOTABLE LOG ENTRIES (errors/warnings/confirmations, chronological):
-{log_summary}
-
-IMPORTANT — read entries chronologically before concluding anything is wrong:
-- A "PROTECTION GAP" line is only a real, ongoing problem if there's no later "Protection
-  gap resolved" line for that same ticker. This system's stop/take-profit orders routinely
-  get replaced (at market open, market close, and whenever a trailing stop ratchets), which
-  briefly shows as a gap and self-heals within seconds — that is normal, not a critical issue.
-  Only call this out as needing attention if a ticker's gap has NO matching resolution
-  anywhere later in today's log.
-- A trade can show a "pending fill" / "monitoring for fill" line followed later by its real
-  outcome (a fill confirmation, or a different error). Always use the LATEST entry for a
-  given ticker/order as the true status, never an earlier in-flight one.
-
-Respond with ONLY the summary text, no preamble, no markdown."""
+            # 2026-12-04: the account value and day P&L come from Portfolio, which nets out what the open shorts
+            # owe. This used to add Alpaca's cash (short-sale money included) to the longs itself -- 12-03 read
+            # "up $2,178.34 (+21.3%)" on a +$25 day.
+            prompt = dreport.build_prompt(
+                today=today_str, total_value=self.portfolio.total_value, day_pnl=self.portfolio.day_pnl,
+                day_start=self.portfolio.day_start_value, long_count=len(self.portfolio.positions),
+                short_count=len(self._short_positions_snapshot()),
+                short_liability=float(getattr(self.portfolio, "short_liability", 0.0) or 0.0),
+                long_trades=trades, short_trades=short_trades, log_lines=notable, log_total=notable_total)
 
             if not self.research_engine.client:
                 logger.warning("Daily report skipped — no ANTHROPIC_API_KEY")
