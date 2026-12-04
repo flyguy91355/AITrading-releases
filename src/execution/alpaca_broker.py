@@ -196,6 +196,7 @@ class AlpacaBroker(Broker):
             buying_power=float(account.buying_power),
             equity=float(account.equity),
             last_equity=float(account.last_equity),
+            balance_asof=str(getattr(account, "balance_asof", "") or "")[:10] or None,
         )
 
     async def submit_order(self, order: Order) -> Order:

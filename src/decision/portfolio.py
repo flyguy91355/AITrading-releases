@@ -11,6 +11,8 @@ from pathlib import Path
 
 import aiosqlite
 
+from src.analytics.composition_benchmark import is_usable_price
+
 logger = logging.getLogger(__name__)
 
 
@@ -310,6 +312,9 @@ class Portfolio:
         # across the day boundary and genuinely missed today's reset -- self-healing that
         # case while leaving an already-correct same-day value alone.
         self.day_start_date: str | None = None
+        # The Alpaca session date day_start_value came from (its `balance_asof`), or None when it is the bot's own
+        # midnight snapshot (2026-12-04, apply_broker_day_start). Persisted, so a restart doesn't re-ask.
+        self.day_start_asof: str | None = None
         # Set while a rotation swap's sell is in flight (submitted but not yet filled) —
         # during this window the sold position and its replacement can be briefly
         # double-counted in total_value, so update_peak() must not ratchet on it.
@@ -403,6 +408,10 @@ class Portfolio:
             await self._db.execute("ALTER TABLE portfolio_state ADD COLUMN day_start_date TEXT")
             await self._db.commit()
             logger.info("Migrated portfolio_state: added day_start_date column")
+        if "day_start_asof" not in _ps_cols:
+            await self._db.execute("ALTER TABLE portfolio_state ADD COLUMN day_start_asof TEXT")
+            await self._db.commit()
+            logger.info("Migrated portfolio_state: added day_start_asof column")
         await self._db.execute("""
             CREATE TABLE IF NOT EXISTS trade_history (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -684,7 +693,7 @@ class Portfolio:
 
     async def _load_state(self):
         async with self._db.execute(
-            "SELECT cash, peak_value, day_start_value, day_start_date FROM portfolio_state WHERE id = 1"
+            "SELECT cash, peak_value, day_start_value, day_start_date, day_start_asof FROM portfolio_state WHERE id = 1"
         ) as cur:
             row = await cur.fetchone()
             if row:
@@ -692,6 +701,7 @@ class Portfolio:
                 self.peak_value = row[1]
                 self.day_start_value = row[2]
                 self.day_start_date = row[3] if len(row) > 3 else None
+                self.day_start_asof = row[4] if len(row) > 4 else None
 
         async with self._db.execute("SELECT * FROM positions") as cur:
             async for row in cur:
@@ -739,8 +749,9 @@ class Portfolio:
         for attempt in range(2):
             try:
                 await self._db.execute(
-                    "INSERT OR REPLACE INTO portfolio_state (id, cash, peak_value, day_start_value, day_start_date) VALUES (1, ?, ?, ?, ?)",
-                    (self.cash, self.peak_value, self.day_start_value, self.day_start_date),
+                    "INSERT OR REPLACE INTO portfolio_state (id, cash, peak_value, day_start_value, day_start_date, "
+                    "day_start_asof) VALUES (1, ?, ?, ?, ?, ?)",
+                    (self.cash, self.peak_value, self.day_start_value, self.day_start_date, self.day_start_asof),
                 )
                 await self._db.commit()
                 return
@@ -909,10 +920,34 @@ class Portfolio:
         re-deriving it from Alpaca on an intraday restart -- omitted only by tests that
         don't care about that guard."""
         self.day_start_value = self.total_value
+        # The bot's own snapshot, not Alpaca's close: apply_broker_day_start replaces it once Alpaca's
+        # previous-close figure is for the right session (2026-12-04).
+        self.day_start_asof = None
         if today_str is not None:
             self.day_start_date = today_str
         for pos in self.positions.values():
             pos.day_open_price = pos.current_price
+
+    def apply_broker_day_start(self, last_equity, balance_asof, prior_session: str | None, today_str: str) -> bool:
+        """Day P/L's baseline from Alpaca's own previous close (2026-12-04, owner-approved fix). The midnight
+        snapshot above reads the account at whatever price each position last traded, after hours included, so on
+        12-04 it started the day at $10,238.00 while Alpaca's 4:00 close was $10,235.54 and the card ran $2.46 off.
+        Alpaca's `last_equity` is "equity as of previous trading day at 16:00:00 ET", but its docs don't say when it
+        rolls over, so it is taken only when its `balance_asof` (the session it belongs to) is the prior trading
+        session. True when it set the baseline."""
+        asof = str(balance_asof or "")[:10]
+        if not prior_session or asof != prior_session:
+            return False
+        if not is_usable_price(last_equity) or float(last_equity) <= 0:
+            return False
+        self.day_start_value = float(last_equity)
+        self.day_start_date = today_str
+        self.day_start_asof = asof
+        return True
+
+    def day_start_confirmed(self, today_str: str, prior_session: str | None) -> bool:
+        """True once today's baseline is Alpaca's close for the prior session (see apply_broker_day_start)."""
+        return bool(prior_session) and self.day_start_date == today_str and self.day_start_asof == prior_session
 
     def add_position(self, position: Position):
         self.positions[position.ticker] = position

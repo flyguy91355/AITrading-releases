@@ -395,6 +395,20 @@ def short_liability(positions: list[dict]) -> float:
     return round(total, 2)
 
 
+def short_counts(positions: list[dict]) -> dict[str, float]:
+    """{ticker: shares short} for every short position. When this changes, Alpaca's cash changed with it (a short
+    opened or a buy-back filled), so OrderManager re-reads cash in the same pass (2026-12-04)."""
+    out: dict[str, float] = {}
+    for p in positions:
+        try:
+            q = float(p.get("shares", 0))
+        except (TypeError, ValueError):
+            continue
+        if q < 0 and p.get("ticker"):
+            out[str(p["ticker"])] = round(abs(q), 6)
+    return out
+
+
 # ---------------------------------------------------------------- Claude veto
 def build_short_veto_prompt(*, today: str, ticker: str, company: str, price: float,
                             snap: TickerSnapshot, vix_close: float, stop_pct: float,

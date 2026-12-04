@@ -3295,8 +3295,12 @@ function renderWinLossList(data) {
   // single tranche shown separately.
   const rows = trades.map(t => {
     const color = t.is_win ? 'var(--green)' : 'var(--red)';
+    // Short Mirror trades count too (2026-12-04), tagged like Recent Exits' covers.
+    const shortTag = t.side === 'short'
+      ? ' <span style="color:#f87171;border:1px solid rgba(239,68,68,.6);border-radius:4px;padding:0 4px;font-size:10px;font-weight:700;">SHORT</span>'
+      : '';
     return `<div class="pl-row">
-      <span class="pl-label">${t.ticker}</span>
+      <span class="pl-label">${t.ticker}${shortTag}</span>
       <span class="pl-price"></span>
       <span class="pl-pct" style="color:${color};">${t.is_win ? 'Win' : 'Loss'}</span>
       <span class="pl-desc" style="color:${color};">${fmt$(t.total_pnl, true)}</span>

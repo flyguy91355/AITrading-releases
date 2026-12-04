@@ -13,6 +13,7 @@ from src.decision.portfolio import Portfolio, Position
 # The project's single shared "is this price a real, finite number" guard
 # (GitHub #85). Pure/stdlib-only module, no circular-import risk from execution.
 from src.analytics.composition_benchmark import is_usable_price
+from src.strategy.short_mirror import short_counts as _short_counts
 from src.strategy.short_mirror import short_liability as _short_liability
 
 logger = logging.getLogger(__name__)
@@ -192,6 +193,9 @@ class OrderManager:
         self.portfolio = portfolio
         self.broker: Broker | None = None
         self.active_orders: dict[str, Order] = {}
+        # Short share counts that portfolio.cash was last read together with (2026-12-04, _sync_short_side).
+        # None = no matching pair yet: the next positions read re-reads cash.
+        self._short_qtys_synced: dict[str, float] | None = {}
 
         # ticker → current stop-loss order ID. Take-profit has no resting-order
         # tracking dict anymore (2026-08-11 redesign) -- it's an active, independent
@@ -1146,6 +1150,33 @@ class OrderManager:
                     await self._liquidate_remainder_after_stop_fire(ticker, pos.shares)
         return True
 
+    async def _sync_short_side(self, positions: list[dict]) -> None:
+        """Short Mirror: set what the shorts owe (Portfolio.total_value nets it out of Alpaca's cash, which holds the
+        short proceeds) -- and, when the shorts' share counts changed, cash with it.
+
+        2026-12-04 (owner: "i dont think the day p/l card is working right with the shorts"): the 10 s positions read
+        used to set the short value alone while cash moved only on certain events, so a buy stop filling at Alpaca
+        (cash down, the short smaller) left the old cash in place and the account value jumped up by the fill's size
+        for 30-60 s -- Day P/L, Portfolio Value, Week/YTD/Total and the Cash card (twice over) all with it. A price
+        move alone never changes cash, so it needs no account read. A count change reads cash and then positions
+        again; both are set only when the two positions reads agree, so a fill landing between the reads keeps the
+        last matching pair and the next tick tries again."""
+        counts = _short_counts(positions)
+        if counts == self._short_qtys_synced:
+            self.portfolio.short_liability = _short_liability(positions)
+            return
+        try:
+            cash = (await self.broker.get_account()).cash
+            again = await self.broker.get_positions()
+        except Exception as e:
+            logger.warning("Short count changed; cash re-read failed, keeping the last matching pair: %s", e)
+            return
+        if _short_counts(again) != counts or not is_usable_price(cash):
+            return
+        self.portfolio.cash = cash
+        self.portfolio.short_liability = _short_liability(again)
+        self._short_qtys_synced = counts
+
     async def _sync_portfolio(self):
         try:
             account = await self.broker.get_account()
@@ -1165,6 +1196,9 @@ class OrderManager:
             if account.last_equity > 0 and self.portfolio.day_start_date != _today_str:
                 self.portfolio.day_start_value = account.last_equity
                 self.portfolio.day_start_date = _today_str
+                # Which session that last_equity is for (2026-12-04): if Alpaca hasn't rolled it over yet, the
+                # dashboard's day-start check replaces it once it has (Portfolio.apply_broker_day_start).
+                self.portfolio.day_start_asof = getattr(account, "balance_asof", None)
             await self.portfolio._save_state()
 
             tp_cfg = self.config.get("take_profit", {})
@@ -1178,7 +1212,9 @@ class OrderManager:
             # book in web/app.py, never to the long side -- adopting one here would give it a
             # SELL stop that ADDS to the short. Record what they owe (Portfolio.total_value
             # nets it out of Alpaca's cash, which holds the short proceeds), then drop them.
-            self.portfolio.short_liability = _short_liability(positions)
+            # Startup reads cash and the shorts as one matching pair (2026-12-04).
+            self._short_qtys_synced = None
+            await self._sync_short_side(positions)
             positions = [p for p in positions if p["shares"] >= 0]
             for p in positions:
                 if p["ticker"] in self.portfolio.positions:
@@ -2792,7 +2828,8 @@ class OrderManager:
             # book in web/app.py, never to the long side -- adopting one here would give it a
             # SELL stop that ADDS to the short. Record what they owe (Portfolio.total_value
             # nets it out of Alpaca's cash, which holds the short proceeds), then drop them.
-            self.portfolio.short_liability = _short_liability(positions)
+            # A share-count change re-reads cash with it (2026-12-04, see _sync_short_side).
+            await self._sync_short_side(positions)
             # GitHub #171: the empty-response guard below must see the UNFILTERED answer -- with only shorts left
             # at Alpaca the long list is legitimately empty and every real long close has to be detected.
             alpaca_returned_any = bool(positions)

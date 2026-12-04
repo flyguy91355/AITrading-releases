@@ -57,6 +57,10 @@ class AccountInfo:
     buying_power: float
     equity: float
     last_equity: float = 0.0  # equity at previous day's close — used for daily P/L
+    # The session date (YYYY-MM-DD) last_equity belongs to -- Alpaca's `balance_asof`, documented as "the date of
+    # the snapshot for last_* fields". Alpaca doesn't document WHEN last_equity rolls over, so the Day P/L baseline
+    # takes last_equity only once this equals the prior trading session (2026-12-04). None if the broker omits it.
+    balance_asof: str | None = None
     # day_trade_count/pattern_day_trader removed entirely (2026-08-08, GitHub #57) --
     # FINRA retired the PDT rule and Alpaca completely removed these fields (along with
     # daytrading_buying_power/last_daytrade_count/last_daytrading_buying_power) from the

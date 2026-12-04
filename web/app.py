@@ -1078,17 +1078,22 @@ def _group_closed_trades(rows: list[tuple]) -> list[dict]:
     first should query rows already sorted timestamp DESC (see _closed_trades_since),
     so each trade's own most recent tranche is the first row encountered for its id.
 
-    Returns one dict per closed trade: {trade_id, ticker, total_pnl, is_win}."""
+    Returns one dict per closed trade: {trade_id, ticker, total_pnl, is_win}. A row may carry
+    a 4th element, its timestamp (2026-12-04): the trade then also gets "closed_at", its
+    first-seen (latest, under DESC order) tranche's time, so short trades can be merged in by
+    time (_merge_closed_trades)."""
     grouped: dict[str, dict] = {}
     trades: list[dict] = []
-    for trade_id, ticker, pnl in rows:
+    for row in rows:
+        trade_id, ticker, pnl = row[:3]
+        stamp = {"closed_at": row[3]} if len(row) > 3 else {}
         if trade_id is None:
             if pnl is not None:
                 trades.append({"trade_id": None, "ticker": ticker,
-                                "total_pnl": pnl, "is_win": pnl > 0})
+                                "total_pnl": pnl, "is_win": pnl > 0, **stamp})
             continue
         if trade_id not in grouped:
-            grouped[trade_id] = {"trade_id": trade_id, "ticker": ticker, "total_pnl": 0.0}
+            grouped[trade_id] = {"trade_id": trade_id, "ticker": ticker, "total_pnl": 0.0, **stamp}
         if pnl is not None:
             grouped[trade_id]["total_pnl"] += pnl
     for trade in grouped.values():
@@ -1597,6 +1602,38 @@ def _short_cover_rows(path: Path, since: str) -> list[dict]:
             "partial": bool(r.get("partial")),
         })
     return out
+
+
+def _short_closed_trades(covers: list[dict]) -> list[dict]:
+    """Win Rate (2026-12-04, owner: "fix 1-3"): the card read only trade_history's long sells, so all 19 Short Mirror
+    trades closed by then (17 wins, +$166.86) were missing. One short = one trade: its buy-backs (a part-filled one
+    and the rest, CELH and XRAY on 12-02) share ticker, entry date and entry price; the trade is a win or loss by its
+    total. Covers with no P&L (price unknown) count for nothing; a short with none usable is left out, same as
+    _group_closed_trades. Input: _short_cover_rows. Output newest-first, shaped like _group_closed_trades' trades
+    plus "closed_at" (its last buy-back) and "side": "short"."""
+    grouped: dict[tuple, dict] = {}
+    for c in covers:
+        key = (c.get("ticker"), c.get("entry_date"), c.get("entry_price"))
+        g = grouped.setdefault(key, {"trade_id": f"short-{key[0]}-{key[1]}", "ticker": key[0], "total_pnl": 0.0,
+                                     "usable": False, "closed_at": "", "side": "short"})
+        if c.get("pnl") is not None:
+            g["total_pnl"] += float(c["pnl"])
+            g["usable"] = True
+        g["closed_at"] = max(g["closed_at"], str(c.get("timestamp") or ""))
+    trades = []
+    for g in grouped.values():
+        if g.pop("usable"):
+            g["total_pnl"] = round(g["total_pnl"], 2)
+            g["is_win"] = g["total_pnl"] > 0
+            trades.append(g)
+    trades.sort(key=lambda t: t["closed_at"], reverse=True)
+    return trades
+
+
+def _merge_closed_trades(longs: list[dict], shorts: list[dict]) -> list[dict]:
+    """Long and short closed trades in one newest-first list for the Win Rate popup (2026-12-04). Sorted by
+    "closed_at"; a trade without one (legacy rows) keeps its place after every dated trade."""
+    return sorted(longs + shorts, key=lambda t: str(t.get("closed_at") or ""), reverse=True)
 
 
 def _append_short_mirror_jsonl(path: Path, rec: dict) -> None:
@@ -2164,6 +2201,9 @@ class DashboardState:
         # price can be momentarily stale/wrong. See _within_reconnect_confirm_window's
         # docstring for the full incident and design.
         self._broker_connected_at: datetime | None = None
+        # Last time _confirm_day_start_from_broker asked Alpaca (2026-12-04): at most once a minute until today's
+        # Day P/L baseline is Alpaca's own close. Throttle only -- whether it's done is persisted (day_start_asof).
+        self._day_start_check_at: datetime | None = None
         # Per-ticker cooldown for the event-triggered position re-analysis (2026-07-27) --
         # a comfortably profitable position only gets re-analyzed when price nears its
         # trailing stop or next target (see position_monitor_loop's docstring), checked
@@ -2254,6 +2294,8 @@ class DashboardState:
         # Cheap "has trade_history actually changed since the last refresh" fingerprint
         # (2026-08-24, GitHub #95) -- see _refresh_win_rate_cache's own docstring.
         self._win_rate_cache_last_sell_id: int | None = None
+        # The short trade log's (mtime_ns, size) at the last refresh (2026-12-04): Win Rate counts short trades too.
+        self._win_rate_cache_last_shorts_sig: tuple | None = None
         # AI-entry recommendation that actually triggered a near-miss promotion buy
         # (2026-07-20) — ticker -> {ai_entry_price, ai_entry_reasoning, recorded_at}.
         # Without this, the specific recommendation/reasoning that led to the buy
@@ -2860,7 +2902,7 @@ class DashboardState:
         if not self.portfolio._db:
             return []
         async with self.portfolio._db.execute(
-            "SELECT trade_id, ticker, pnl FROM trade_history "
+            "SELECT trade_id, ticker, pnl, timestamp FROM trade_history "
             "WHERE action = 'SELL' AND timestamp >= ? "
             "ORDER BY timestamp DESC",
             (effective_cutoff,),
@@ -2903,11 +2945,23 @@ class DashboardState:
                 row = await cur.fetchone()
             latest_sell_id = row[0] if row else None
             have_fingerprint = True
-            if self._win_rate_cache and latest_sell_id == self._win_rate_cache_last_sell_id:
-                return
+        # Short Mirror trades live in their own log (2026-12-04): its size + mtime is the shorts' half of the
+        # fingerprint, so a buy-back refreshes the card too.
+        try:
+            _st = _SHORT_MIRROR_TRADES_PATH.stat()
+            shorts_sig = (_st.st_mtime_ns, _st.st_size)
+        except OSError:
+            shorts_sig = None
+        if (have_fingerprint and self._win_rate_cache and latest_sell_id == self._win_rate_cache_last_sell_id
+                and shorts_sig == self._win_rate_cache_last_shorts_sig):
+            return
 
-        current_arch_trades = await self._closed_trades_since(_CURRENT_ARCHITECTURE_START)
-        all_time_trades = await self._closed_trades_since(self.live_account_start)
+        covers = await asyncio.to_thread(_short_cover_rows, _SHORT_MIRROR_TRADES_PATH, self.live_account_start)
+        current_arch_trades = _merge_closed_trades(
+            await self._closed_trades_since(_CURRENT_ARCHITECTURE_START),
+            _short_closed_trades([c for c in covers if str(c.get("timestamp") or "") >= _CURRENT_ARCHITECTURE_START]))
+        all_time_trades = _merge_closed_trades(
+            await self._closed_trades_since(self.live_account_start), _short_closed_trades(covers))
         closed_current_arch = len(current_arch_trades)
         wins_current_arch = sum(1 for t in current_arch_trades if t["is_win"])
         closed_all_time = len(all_time_trades)
@@ -2919,10 +2973,9 @@ class DashboardState:
             "win_rate_all_time_pct": round(
                 (wins_all_time / closed_all_time * 100) if closed_all_time else 0.0, 1),
             "closed_all_time": closed_all_time,
-            # Already most-recent-first: _closed_trades_since queries ORDER BY timestamp
-            # DESC, and _group_closed_trades preserves first-seen order per trade_id --
-            # since DESC means each trade's own most recent (final) tranche is the first
-            # row encountered for that id, groups end up ordered by their latest activity.
+            # Most-recent-first: each trade's closed_at is its latest tranche or buy-back
+            # (_closed_trades_since queries ORDER BY timestamp DESC), and _merge_closed_trades
+            # sorts the longs and shorts together by it.
             "trades": current_arch_trades,
         }
         # Recorded only AFTER the recompute above actually succeeded (fixed, GitHub
@@ -2936,6 +2989,7 @@ class DashboardState:
         # the next tick has a real baseline instead of its __init__ default.
         if have_fingerprint:
             self._win_rate_cache_last_sell_id = latest_sell_id
+            self._win_rate_cache_last_shorts_sig = shorts_sig
 
     async def _process_sell_analysis_queue(self) -> None:
         """"Recent Sell" post-mortem (2026-08-21, owner request: "an analisys of what
@@ -3436,6 +3490,37 @@ class DashboardState:
             await self.broadcast({"type": "ai_log", "entry": entry})
             await self.broadcast({"type": "broker_status", "connected": False})
 
+    async def _confirm_day_start_from_broker(self) -> None:
+        """Day P/L starts from Alpaca's own previous close (2026-12-04, owner: "i dont think the day p/l card is
+        working right with the shorts"). The midnight reset in position_update_loop is only a stand-in: it reads the
+        account at after-hours prices, so 12-04 started at $10,238.00 against Alpaca's $10,235.54 close. Once
+        Alpaca's last_equity is for the prior trading session (its balance_asof says which), that becomes today's
+        baseline -- checked at most once a minute until then; a restart reads day_start_asof and doesn't re-ask.
+        Display and the daily-loss check only: a failed read just leaves the stand-in for the next try."""
+        now = datetime.now()
+        if self._day_start_check_at and (now - self._day_start_check_at).total_seconds() < 60:
+            return
+        self._day_start_check_at = now
+        today = self._now_et().date().isoformat()
+        try:
+            prior = sdip.prior_session_date(await self._stress_dip_sessions(), today)
+            if not prior or self.portfolio.day_start_confirmed(today, prior):
+                return
+            account = await self.order_manager.broker.get_account()
+        except Exception as e:
+            logger.warning("Day P/L baseline check failed (keeping the current one): %s", e)
+            return
+        old = self.portfolio.day_start_value
+        if not self.portfolio.apply_broker_day_start(account.last_equity, account.balance_asof, prior, today):
+            return
+        await self.portfolio._save_state()
+        entry = self.add_ai_log(
+            "SYSTEM", "PORTFOLIO",
+            f"Day P/L now measured from Alpaca's {prior} close ${account.last_equity:,.2f} "
+            f"(the bot's own start-of-day figure was ${old:,.2f})", "neutral")
+        await self.broadcast({"type": "ai_log", "entry": entry})
+        await self.broadcast({"type": "portfolio", "portfolio": self.get_portfolio_snapshot()})
+
     async def position_update_loop(self):
         _current_day = self._now_et().date()
         while True:
@@ -3472,6 +3557,7 @@ class DashboardState:
                 continue
             if not self.broker_connected:
                 continue
+            await self._confirm_day_start_from_broker()
             try:
                 _prev_prices = {t: pos.current_price for t, pos in self.portfolio.positions.items()}
                 _closed_at_broker = await self.order_manager.update_positions()
