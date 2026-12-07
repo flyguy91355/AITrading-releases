@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 
 from src.execution.broker import Broker, Order, OrderSide, OrderType, OrderStatus
 from src.execution.alpaca_broker import AlpacaBroker
+from src.execution.trade_stream import run_trade_stream
 from src.decision.portfolio import Portfolio, Position
 # The project's single shared "is this price a real, finite number" guard
 # (GitHub #85). Pure/stdlib-only module, no circular-import risk from execution.
@@ -226,6 +227,9 @@ class OrderManager:
         # successfully sets it up. See docs/superpowers/specs/
         # 2026-07-24-alpaca-trade-updates-stream-design.md.
         self._trade_updates_stream = None
+        # Its background task, kept so it can't be garbage-collected mid-run (asyncio keeps only a
+        # weak reference to a task).
+        self._trade_updates_task = None
         # Bot vs Alpaca match check (2026-11-27): web/app.py sets this to a plain callable(symbol)
         # that schedules a read-only check after every fill. Called from _handle_trade_update.
         self.on_fill = None
@@ -382,7 +386,9 @@ class OrderManager:
                 logger.info("trade_updates stream unavailable (missing credentials) — using polling only")
                 return
             stream.subscribe_trade_updates(self._handle_trade_update)
-            asyncio.create_task(stream._trading_ws._run_forever())
+            # Our own reconnect loop, not the library's _run_forever: that one retries every 0.01 s with no
+            # backoff (2026-12-04: 1,247 refused reconnects in 8 min). See src/execution/trade_stream.py.
+            self._trade_updates_task = asyncio.create_task(run_trade_stream(stream._trading_ws))
             self._trade_updates_stream = stream
             logger.info("Alpaca trade_updates stream started")
         except Exception as e:
