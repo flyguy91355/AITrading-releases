@@ -1336,6 +1336,7 @@ tbody tr:hover { background: var(--bg-card-hover); }
     <div style="display:flex;gap:8px;margin-bottom:14px;">
       <button id="manualBuyTab" onclick="switchManualTab('buy')" style="flex:1;padding:7px;background:#10b98122;border:1px solid #10b981;border-radius:6px;color:#10b981;cursor:pointer;font-size:13px;">BUY</button>
       <button id="manualSellTab" onclick="switchManualTab('sell')" style="flex:1;padding:7px;background:var(--bg-card);border:1px solid var(--border);border-radius:6px;color:var(--text-secondary);cursor:pointer;font-size:13px;">SELL</button>
+      <button id="manualShortTab" onclick="switchManualTab('short')" style="flex:1;padding:7px;background:var(--bg-card);border:1px solid var(--border);border-radius:6px;color:var(--text-secondary);cursor:pointer;font-size:13px;" title="Short a stock by hand. It is managed like the short mirror's own shorts: buy stop at Alpaca, trailed down each night, bought back after 20 sessions.">SHORT</button>
     </div>
     <div id="manualBuyPanel">
       <div class="trade-field"><label>Ticker</label><input type="text" class="trade-input" id="manualBuyTicker" placeholder="AAPL" style="text-transform:uppercase;width:100px;"></div>
@@ -1351,6 +1352,16 @@ tbody tr:hover { background: var(--bg-card-hover); }
       <div id="manualSellList" style="max-height:240px;overflow-y:auto;"></div>
       <div class="trade-actions" style="margin-top:10px;">
         <button class="cancel-btn" onclick="closeManualTradeModal()">Close</button>
+      </div>
+    </div>
+    <div id="manualShortPanel" style="display:none;">
+      <div class="trade-field"><label>Ticker</label><input type="text" class="trade-input" id="manualShortTicker" placeholder="NVDA" style="text-transform:uppercase;width:100px;"></div>
+      <div class="trade-field"><label>Dollar Amount</label><input type="number" class="trade-input" id="manualShortDollars" placeholder="500" min="1"></div>
+      <div id="manualShortResult" style="font-size:12px;color:var(--text-muted);margin:8px 0;min-height:36px;"></div>
+      <div class="trade-actions">
+        <button class="confirm-btn" onclick="submitManualShort()">Get Quote</button>
+        <button id="manualShortConfirmBtn" class="confirm-btn" style="display:none;background:#ef4444;" onclick="confirmManualShort()">Confirm Short</button>
+        <button class="cancel-btn" onclick="closeManualTradeModal()">Cancel</button>
       </div>
     </div>
   </div>
@@ -7160,6 +7171,20 @@ function renderPositionLightweightChart(container, points, refLines, opts) {
   return result;
 }
 
+// Research / Deep Dive (2026-12-08, owner: the research "couldnt tell if [the broker] would short it"): one free
+// Alpaca asset read says whether it can be shorted here, with a Short button into + Trade's SHORT tab.
+async function loadShortable(ticker) {
+  const show = html => { const el = document.getElementById('ddShortable'); if (el && _ddModalCurrentTicker === ticker) el.innerHTML = html; };
+  try {
+    const d = await (await fetch(`/api/shortable/${encodeURIComponent(ticker)}`)).json();
+    if (d.error) { show(`Alpaca: couldn't check whether it can be shorted (${_shortEsc(d.error)})`); return; }
+    const btn = d.can_short && !d.held_short
+      ? ` <button class="cancel-btn" style="padding:2px 10px;font-size:11px;margin-left:6px;" onclick="closeDeepDiveModal();openManualTradeModal('short', '${_shortEsc(ticker)}')">Short…</button>` : '';
+    const mark = d.can_short ? '<span style="color:var(--green);">✓</span>' : '<span style="color:var(--red);">✗</span>';
+    show(`${mark} ${_shortEsc(d.text)}${d.held_short ? ' — already shorted (see Open Positions)' : ''}${btn}`);
+  } catch (e) { show("Alpaca: couldn't check whether it can be shorted"); }
+}
+
 async function runDeepDiveFromResearch() {
   if (!_ddModalCurrentTicker) return;
   const ticker = _ddModalCurrentTicker;
@@ -7207,6 +7232,7 @@ function showResearchModal(ticker, r) {
     </div>` : '';
 
   document.getElementById('ddModalBody').innerHTML = `
+    <div id="ddShortable" style="font-size:12px;color:var(--text-muted);margin-bottom:10px;">Alpaca: checking whether it can be shorted…</div>
     <div style="margin-bottom:14px;">
       <div style="display:flex;align-items:center;gap:10px;margin-bottom:5px;justify-content:space-between;">
         <div style="display:flex;align-items:center;gap:10px;">
@@ -7239,6 +7265,7 @@ function showResearchModal(ticker, r) {
   // text (owner report, 2026-08-07). Reset by closeDeepDiveModal() for every other caller.
   document.querySelector('#deepDiveModal .trade-modal').style.width = '760px';
   document.getElementById('deepDiveModal').classList.add('active');
+  loadShortable(ticker);
 }
 
 function closeDDConfirm() {
@@ -7375,6 +7402,7 @@ function showDeepDiveModal(ticker, dd) {
   const ts = tsRaw ? new Date(tsRaw).toLocaleString() : null;
 
   document.getElementById('ddModalBody').innerHTML = `
+    <div id="ddShortable" style="font-size:12px;color:var(--text-muted);margin-bottom:10px;">Alpaca: checking whether it can be shorted…</div>
     <!-- Candlestick chart slot — filled async by appendDeepDiveChart after the modal opens -->
     <div style="margin-bottom:14px;">
       <div style="display:flex;align-items:center;gap:10px;margin-bottom:5px;justify-content:space-between;">
@@ -7450,6 +7478,7 @@ function showDeepDiveModal(ticker, dd) {
   // text (owner report, 2026-08-07). Reset by closeDeepDiveModal() for every other caller.
   document.querySelector('#deepDiveModal .trade-modal').style.width = '760px';
   document.getElementById('deepDiveModal').classList.add('active');
+  loadShortable(ticker);
 }
 
 // Copies the Deep Dive / Research modal's visible content as plain text (2026-07-22).
@@ -7604,13 +7633,18 @@ function closeDeepDiveModal() {
 
 let _manualBuyPending = null;
 
-function openManualTradeModal() {
-  switchManualTab('buy');
+function openManualTradeModal(tab = 'buy', ticker = '') {
+  switchManualTab(tab);
   document.getElementById('manualBuyTicker').value = '';
   document.getElementById('manualBuyDollars').value = '';
   document.getElementById('manualBuyResult').textContent = '';
   document.getElementById('manualConfirmBtn').style.display = 'none';
   _manualBuyPending = null;
+  document.getElementById('manualShortTicker').value = tab === 'short' ? ticker : '';
+  document.getElementById('manualShortDollars').value = '';
+  document.getElementById('manualShortResult').textContent = '';
+  document.getElementById('manualShortConfirmBtn').style.display = 'none';
+  _manualShortPending = null;
   const sellList = document.getElementById('manualSellList');
   sellList.innerHTML = '';
   if (positionData) {
@@ -7653,6 +7687,10 @@ function closeManualTradeModal() {
 function switchManualTab(tab) {
   document.getElementById('manualBuyPanel').style.display = tab === 'buy' ? '' : 'none';
   document.getElementById('manualSellPanel').style.display = tab === 'sell' ? '' : 'none';
+  document.getElementById('manualShortPanel').style.display = tab === 'short' ? '' : 'none';
+  document.getElementById('manualShortTab').style.background = tab === 'short' ? '#f8717122' : 'var(--bg-card)';
+  document.getElementById('manualShortTab').style.borderColor = tab === 'short' ? '#f87171' : 'var(--border)';
+  document.getElementById('manualShortTab').style.color = tab === 'short' ? '#f87171' : 'var(--text-secondary)';
   document.getElementById('manualBuyTab').style.background = tab === 'buy' ? '#10b98122' : 'var(--bg-card)';
   document.getElementById('manualBuyTab').style.borderColor = tab === 'buy' ? '#10b981' : 'var(--border)';
   document.getElementById('manualBuyTab').style.color = tab === 'buy' ? '#10b981' : 'var(--text-secondary)';
@@ -7704,6 +7742,61 @@ async function submitManualBuy() {
     resultEl.style.color = 'var(--red)';
     resultEl.textContent = 'Network error';
   }
+}
+
+// + Trade's SHORT tab (2026-12-08, owner: "also in the +trade button i could trade long, no option for shorting",
+// then "Manage like mirror"). The quote asks Alpaca (easy to borrow, buying power) and sizes whole shares under the
+// same risk rule as a manual buy; Confirm opens it the mirror's way, so the mirror manages it from then on.
+let _manualShortPending = null;
+function _shortEsc(v) {
+  return String(v ?? '').replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
+}
+function _manualShortExitText(d) {
+  if (d.exit_mode === 'average') return `bought back at the first close under its 5-day average, or after session ${d.max_hold_sessions}`;
+  if (d.exit_mode === 'tighten') return `its buy stop tightened as the price falls, bought back after session ${d.max_hold_sessions}`;
+  return `its buy stop trailed down each night, bought back after session ${d.max_hold_sessions}`;
+}
+async function submitManualShort() {
+  const ticker = document.getElementById('manualShortTicker').value.trim().toUpperCase();
+  const dollars = parseFloat(document.getElementById('manualShortDollars').value);
+  const resultEl = document.getElementById('manualShortResult');
+  const confirmBtn = document.getElementById('manualShortConfirmBtn');
+  _manualShortPending = null;
+  confirmBtn.style.display = 'none';
+  if (!ticker || !dollars || dollars <= 0) {
+    resultEl.style.color = 'var(--red)';
+    resultEl.textContent = 'Enter a ticker and dollar amount.';
+    return;
+  }
+  resultEl.style.color = 'var(--text-muted)';
+  resultEl.textContent = 'Asking Alpaca…';
+  try {
+    const resp = await fetch('/api/manual-short', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ticker, dollars})});
+    const data = await resp.json();
+    if (!resp.ok) {
+      resultEl.style.color = 'var(--red)';
+      resultEl.textContent = data.detail || 'Error';
+      return;
+    }
+    _manualShortPending = data;
+    const cappedNote = data.capped ? ` (capped by risk — requested $${dollars.toFixed(2)})` : '';
+    const warn = (data.warnings || []).map(w => `<div style="margin-top:8px;padding:8px 10px;background:#78350f;border:1px solid #d97706;border-radius:6px;color:#fde68a;">⚠️ ${_shortEsc(w)}</div>`).join('');
+    const closed = data.market_open ? '' : `<div style="margin-top:8px;color:var(--text-muted);">The market is closed — a short can be opened from ${_shortEsc(data.hours)}.</div>`;
+    resultEl.style.color = 'var(--text-primary)';
+    resultEl.innerHTML = `<strong>SHORT ${_shortEsc(data.ticker)}</strong> @ $${data.price.toFixed(2)} &nbsp;|&nbsp; ${data.shares} shares &nbsp;|&nbsp; $${data.dollars.toFixed(2)}${cappedNote}<br>Buy stop: $${data.stop.toFixed(2)} (+${data.stop_pct.toFixed(1)}%)`
+      + `<div style="margin-top:6px;color:var(--text-muted);">Managed like the short mirror's own shorts: ${_manualShortExitText(data)}.</div>${warn}${closed}`;
+    if (data.market_open) confirmBtn.style.display = '';
+  } catch (e) {
+    resultEl.style.color = 'var(--red)';
+    resultEl.textContent = 'Network error';
+  }
+}
+function confirmManualShort() {
+  if (!_manualShortPending || !ws) return;
+  const p = _manualShortPending;
+  if (!confirm(`Short ${p.shares} shares of ${p.ticker} at market? Its buy stop goes in at $${p.stop.toFixed(2)}.`)) return;
+  ws.send(JSON.stringify({command: 'confirm_short', confirmation_id: p.confirmation_id}));
+  closeManualTradeModal();
 }
 
 function confirmManualBuy() {

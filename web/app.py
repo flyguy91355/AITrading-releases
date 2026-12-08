@@ -1842,6 +1842,30 @@ def _sd_ticker_facts(ticker: str) -> dict:
     return out
 
 
+def _manual_short_basis(rows: list[dict], today: str) -> dict:
+    """A short opened by hand (2026-12-08): the stock's stop basis for the mirror's 3 x ATR rule, from its completed
+    daily bars before today (a session still trading never counts). atr is None under 15 clean bars, and the stop
+    then falls back to the widest one (smir.stop_distance_pct's stop_max_pct)."""
+    done = [r for r in rows if str(r.get("date", ""))[:10] < today
+            and all(is_usable_price(r.get(k)) for k in ("high", "low", "close"))]
+    if not done:
+        return {"atr": None, "ref_close": None, "signal_date": "", "rsi2": None}
+    closes = [float(r["close"]) for r in done]
+    atr = sdip.atr_wilder([float(r["high"]) for r in done], [float(r["low"]) for r in done], closes, 14) \
+        if len(done) >= 15 else None
+    return {"atr": atr, "ref_close": closes[-1], "signal_date": str(done[-1]["date"])[:10],
+            "rsi2": sdip.rsi_wilder(closes, 2)}
+
+
+def _sd_manual_short_rows(ticker: str) -> list[dict]:
+    """Thread body: about three months of the stock's Yahoo daily bars, the mirror's own source (one download at a
+    time through _sd_download_rows)."""
+    for t, rows in _sd_download_rows([ticker], "3mo"):
+        if t == ticker:
+            return rows
+    return []
+
+
 def _track2_decline_cooling(declined: dict | None, today: date, cooldown_days: int) -> bool:
     """True while a Track 2 approaching-cross candidate whose fresh analysis rejected it
     is still inside its retry cooldown (2026-10-30). _run_sma_trend_scan re-sent the same
@@ -2408,6 +2432,7 @@ class DashboardState:
         self._short_exit_closes: dict = {}
         self._short_opening: set = set()
         self._short_covering: set = set()
+        self._manual_short_pending: dict = {}    # + Trade's SHORT quotes, 60 s each (2026-12-08)
         self._short_unknown_seen: dict = {}
         self._short_logged: set = set()
         self._broker_check_logged_hour: str | None = None
@@ -4496,6 +4521,14 @@ class DashboardState:
                     await websocket.send_json({"type": "trade_error", "error": str(e)})
             finally:
                 self._confirm_in_progress.discard(signal.ticker)
+
+        elif cmd == "confirm_short":
+            # + Trade's SHORT tab (2026-12-08): the owner confirmed a quote from POST /api/manual-short.
+            ok, err = await self._manual_short_open(data.get("confirmation_id", ""))
+            if ok:
+                await self.broadcast({"type": "portfolio", "portfolio": self.get_portfolio_snapshot()})
+            else:
+                await websocket.send_json({"type": "trade_error", "error": err})
 
         elif cmd == "cover_short":
             # Manual cover of a Short Mirror short (2026-12-02): shorts never enter
@@ -7751,18 +7784,8 @@ class DashboardState:
         if sector and sum(1 for b in self._short_book.values() if b.get("sector") == sector) >= cfg.max_per_sector:
             await self._sm_mark(t, "skipped", f"Skipped -- {cfg.max_per_sector} shorts already in {sector}")
             return False
-        price = 0.0
-        try:
-            price = float(await broker.get_quote(t) or 0.0)
-        except Exception:
-            price = 0.0
-        if not is_usable_price(price) or price <= 0:
-            try:
-                q = await self.market_data.get_quote(t)
-                price = float(getattr(q, "price", 0.0) or 0.0)
-            except Exception:
-                price = 0.0
-        if not is_usable_price(price) or price <= 0:
+        price = await self._short_live_price(t)
+        if price <= 0:
             await self._sm_mark(t, "skipped", "Skipped -- no live price")
             return False
         snap = sdip.TickerSnapshot(
@@ -7828,7 +7851,20 @@ class DashboardState:
                                 f"this ${qty * price:,.0f} would pass {cfg.max_gross_exposure_pct:g}% of equity "
                                 f"(${equity:,.0f})")
             return False
+        return await self._short_open_position(
+            t, qty, price, cfg, today, atr=snap.atr, ref_close=snap.close, signal_date=snap.date,
+            stop_pct=stop_pct, sector=sector, company=facts.get("company") or t, vix=vix, rsi2=snap.rsi2,
+            reason=f"Claude check: {reason}")
 
+    async def _short_open_position(self, t: str, qty: int, price: float, cfg, today: str, *, atr, ref_close,
+                                   signal_date: str, stop_pct: float, sector: str, company: str, vix, rsi2,
+                                   reason: str, manual: bool = False) -> bool:
+        """The order half of every short (2026-12-08: shared by the mirror's entries and a short opened by hand from
+        + Trade, _manual_short_open): a whole-share market SELL, its own status waited on and cancelled if it doesn't
+        finish, the book entry (so the trail, the long-mode lock, the time exit and the monitor manage it like any
+        mirror short), the short trade log, then the GTC buy stop -- a short whose stop can't be placed is bought
+        straight back. True once shares are short. Every gate is the caller's."""
+        broker = self.order_manager.broker
         import uuid as _uuid
         self._short_opening.add(t)
         self._short_hold_peak()
@@ -7863,30 +7899,36 @@ class DashboardState:
                 return False
             await self._short_resync_value()
             entry = float(getattr(final, "filled_price", None) or price)
-            stop = smir.short_stop_price(entry, snap.atr, snap.close, cfg)
+            stop = smir.short_stop_price(entry, atr, ref_close, cfg)
             self._short_book[t] = {
-                "qty": filled, "entry_price": entry, "entry_date": today, "signal_date": snap.date,
-                "ref_close": snap.close, "atr": snap.atr, "stop": stop, "stop_pct": round(stop_pct, 2),
-                "stop_order_id": None, "open_order_id": order.broker_order_id, "rsi2": snap.rsi2,
-                "vix": vix, "sector": sector, "company": facts.get("company") or t,
-                "last_price": entry, "unrealized_pnl": 0.0, "reason": f"Claude check: {reason}",
+                "qty": filled, "entry_price": entry, "entry_date": today, "signal_date": signal_date,
+                "ref_close": ref_close, "atr": atr, "stop": stop, "stop_pct": round(stop_pct, 2),
+                "stop_order_id": None, "open_order_id": order.broker_order_id, "rsi2": rsi2,
+                "vix": vix, "sector": sector, "company": company,
+                "last_price": entry, "unrealized_pnl": 0.0, "reason": reason,
                 "at": datetime.now().isoformat(timespec="seconds"),
             }
+            rec = {"event": "short", "at": datetime.now().isoformat(timespec="seconds"), "ticker": t,
+                   "qty": filled, "price": entry, "stop": stop, "order_id": order.broker_order_id,
+                   "signal_date": signal_date, "rsi2": rsi2, "vix": vix, "is_paper": self._short_is_paper(),
+                   "reason": reason}
+            if manual:
+                self._short_book[t]["manual"] = rec["manual"] = True
             await asyncio.to_thread(_save_short_mirror_book, dict(self._short_book))
-            _append_short_mirror_jsonl(_SHORT_MIRROR_TRADES_PATH, {
-                "event": "short", "at": datetime.now().isoformat(timespec="seconds"), "ticker": t,
-                "qty": filled, "price": entry, "stop": stop, "order_id": order.broker_order_id,
-                "signal_date": snap.date, "rsi2": snap.rsi2, "vix": vix, "is_paper": self._short_is_paper(),
-                "reason": f"Claude check: {reason}"})
+            _append_short_mirror_jsonl(_SHORT_MIRROR_TRADES_PATH, rec)
             self._short_state.setdefault("status", {})[t] = {
-                "status": "shorted", "reason": f"Shorted {filled} @ ${entry:.2f}; Claude check: {reason}",
+                "status": "shorted", "reason": f"Shorted {filled} @ ${entry:.2f}; {reason}",
                 "at": datetime.now().isoformat(timespec="seconds")}
+            why = ("opened by hand from + Trade" if manual
+                   else f"RSI(2) {rsi2:.1f} | VIX {float(vix):.2f}")
             await self._sm_log(
-                f"SHORT {filled} shares @ ${entry:.2f} (${filled * entry:,.0f}) | RSI(2) {snap.rsi2:.1f} | "
-                f"VIX {float(vix):.2f} | buy stop ${stop:.2f} (+{stop_pct:.1f}%)", "sell", ticker=t)
+                f"SHORT {filled} shares @ ${entry:.2f} (${filled * entry:,.0f}) | {why} | "
+                f"buy stop ${stop:.2f} (+{stop_pct:.1f}%)", "sell", ticker=t)
             asyncio.create_task(_notify(
-                f"SHORT {t} (short mirror)",
-                f"{filled} shares @ ${entry:.2f} | RSI(2) {snap.rsi2:.1f}, VIX {float(vix):.1f}, stop +{stop_pct:.1f}%",
+                f"SHORT {t} ({'by hand' if manual else 'short mirror'})",
+                f"{filled} shares @ ${entry:.2f} | "
+                + ("opened by hand" if manual else f"RSI(2) {rsi2:.1f}, VIX {float(vix):.1f}")
+                + f", stop +{stop_pct:.1f}%",
                 priority="high", tags="chart_with_downwards_trend"))
             if not await self._short_place_stop(t):
                 await self._short_cover(t, "the buy stop could not be placed")
@@ -8078,6 +8120,17 @@ class DashboardState:
             return False, f"No short position in {t}"
         if t in self._short_covering:
             return False, f"{t} is already being bought back"
+        is_open, hours = await self._short_hours_now()
+        if not is_open:
+            return False, f"The market is closed -- a short can be bought back by hand from {hours}"
+        await self._sm_log("Manual cover requested from the dashboard -- buying it back at market", ticker=t)
+        if await self._short_cover(t, "manual cover"):
+            return True, ""
+        return False, f"{t} wasn't bought back (see the AI log) -- its stop is still in place"
+
+    async def _short_hours_now(self) -> tuple[bool, str]:
+        """(regular session open right now, its hours in words) from Alpaca's calendar, so half-days close on time.
+        A market order to short or cover by hand outside them would sit waiting for the open."""
         try:
             sessions = await self._stress_dip_sessions()
         except Exception:
@@ -8085,14 +8138,183 @@ class DashboardState:
         now = self._now_et()
         s_today = sdip.session_for(sessions, now.date().isoformat())
         hhmm = now.strftime("%H:%M")
-        if not (s_today and s_today["open"] <= hhmm < s_today["close"] and self._is_market_open()):
-            hours = (f"{s_today['open'].lstrip('0')} to {s_today['close']} ET today" if s_today
-                     else "9:30 to 16:00 ET on market days")
-            return False, f"The market is closed -- a short can be bought back by hand from {hours}"
-        await self._sm_log("Manual cover requested from the dashboard -- buying it back at market", ticker=t)
-        if await self._short_cover(t, "manual cover"):
-            return True, ""
-        return False, f"{t} wasn't bought back (see the AI log) -- its stop is still in place"
+        hours = (f"{s_today['open'].lstrip('0')} to {s_today['close']} ET today" if s_today
+                 else "9:30 to 16:00 ET on market days")
+        return bool(s_today and s_today["open"] <= hhmm < s_today["close"] and self._is_market_open()), hours
+
+    async def _short_live_price(self, t: str) -> float:
+        """The live price for a short: Alpaca's quote, else the market-data quote; 0.0 when neither is usable."""
+        price = 0.0
+        try:
+            price = float(await self.order_manager.broker.get_quote(t) or 0.0)
+        except Exception:
+            price = 0.0
+        if not is_usable_price(price) or price <= 0:
+            try:
+                q = await self.market_data.get_quote(t)
+                price = float(getattr(q, "price", 0.0) or 0.0)
+            except Exception:
+                price = 0.0
+        return price if is_usable_price(price) and price > 0 else 0.0
+
+    async def _manual_short_blocker(self, t: str) -> str:
+        """Why a short by hand can't open now ("" = it can), 2026-12-08. The mirror entries' own refusals: the long side,
+        an open order, Alpaca's borrow flags (easy to borrow only: no borrow fees), the account's shorting switch, the
+        mirror's drawdown halt. Left to the owner: no Claude check, no slot or sector limit, either mode."""
+        if not self.broker_connected or not self.order_manager:
+            return "Broker not connected"
+        if self.stopped:
+            return "The bot is stopped -- press Start first (a stopped bot doesn't manage a short)"
+        if t in self._short_book or t in self._short_opening:
+            return f"{t} is already shorted"
+        if t in self._short_covering:
+            return f"{t} is being bought back right now"
+        if t in self.portfolio.positions or t in self._stress_dip_book or t in self._pending_buy_reservations:
+            return f"You own {t} -- sell it first (one stock can't be held long and short at once)"
+        cfg = self._short_cfg()
+        if sdip.drawdown_halted(self.portfolio.total_value, self.portfolio.peak_value, cfg.drawdown_halt_pct):
+            return f"The account is {cfg.drawdown_halt_pct:.0f}%+ below its peak -- no new shorts"
+        broker = self.order_manager.broker
+        try:
+            if not await broker.get_shorting_enabled():
+                return "The Alpaca account has shorting turned off"
+        except Exception as e:
+            return f"Couldn't read the account's shorting setting ({e})"
+        try:
+            flags = await broker.get_asset_flags(t)
+        except Exception as e:
+            return f"Couldn't ask Alpaca whether {t} can be shorted ({e})"
+        if not flags.get("tradable"):
+            return f"Alpaca doesn't trade {t}"
+        if not flags.get("shortable"):
+            return f"Alpaca won't let {t} be shorted"
+        if not flags.get("easy_to_borrow"):
+            return f"{t} is hard to borrow at Alpaca -- the bot only shorts easy-to-borrow stocks (no borrow fees)"
+        try:
+            open_orders = await broker.get_open_orders()
+        except Exception as e:
+            return f"Couldn't read open orders ({e})"
+        if any(o.get("ticker") == t for o in open_orders):
+            return f"{t} already has an open order at Alpaca"
+        return ""
+
+    async def _manual_short_room(self, qty: int, price: float, cfg) -> str:
+        """The account's room for a new short ("" = room): longs + shorts + this one under max_gross_exposure_pct
+        (GitHub #169), and Alpaca's buying power at 3% over the price (its documented check for a market short)."""
+        long_value = sum(float(pp.shares) * float(pp.current_price) for pp in self.portfolio.positions.values())
+        short_value = float(getattr(self.portfolio, "short_liability", 0.0) or 0.0)
+        equity = float(self.portfolio.total_value)
+        if not smir.gross_exposure_ok(long_value, short_value, qty * price, equity, cfg.max_gross_exposure_pct):
+            return (f"Longs ${long_value:,.0f} + shorts ${short_value:,.0f} + this ${qty * price:,.0f} would pass "
+                    f"{cfg.max_gross_exposure_pct:g}% of the account (${equity:,.0f})")
+        try:
+            acct = await self.order_manager.broker.get_account()
+        except Exception as e:
+            return f"Couldn't read buying power ({e})"
+        if acct.buying_power < qty * price * 1.03:
+            return f"Not enough buying power (${acct.buying_power:,.0f})"
+        return ""
+
+    async def _manual_short_quote(self, ticker, dollars) -> dict:
+        """+ Trade's SHORT tab, step 1 (2026-12-08, owner: "also in the +trade button i could trade long, no option for
+        shorting", then "Manage like mirror"): what a short of `dollars` would be. Whole shares, the mirror's 3 x ATR
+        buy stop, sized no bigger than the risk rule lets a manual buy be. Places nothing; raises ValueError with the
+        reason it can't. The quote is good for 60 s (_manual_short_open)."""
+        import re as _re
+        import uuid as _uuid
+        t = str(ticker or "").strip().upper()
+        if not _re.fullmatch(r"[A-Z][A-Z.\-]{0,9}", t):
+            raise ValueError("Enter a stock symbol")
+        try:
+            dollars = float(dollars)
+        except (TypeError, ValueError):
+            raise ValueError("Enter a dollar amount")
+        if not is_usable_price(dollars) or dollars <= 0:
+            raise ValueError("Enter a dollar amount")
+        why = await self._manual_short_blocker(t)
+        if why:
+            raise ValueError(why)
+        price = await self._short_live_price(t)
+        if price <= 0:
+            raise ValueError(f"No live price for {t}")
+        cfg = self._short_cfg()
+        today = self._now_et().date().isoformat()
+        basis = _manual_short_basis(await asyncio.to_thread(_sd_manual_short_rows, t), today)
+        atr, ref = float(basis["atr"] or 0.0), float(basis["ref_close"] or 0.0)
+        stop_pct = smir.stop_distance_pct(atr, ref, cfg)
+        stop = smir.short_stop_price(price, atr, ref, cfg)
+        # The manual buy's own cap, mirrored: risk per share is stop - price for a short.
+        cap = float(self.risk_manager.calculate_position_size(price, 2 * price - stop, self.portfolio.total_value))
+        use = min(dollars, cap)
+        qty = smir.short_qty(use, price)
+        if qty < 1:
+            raise ValueError(f"One share (${price:.2f}) is more than ${use:,.0f}"
+                             + (" (the most one trade may risk)" if use < dollars else ""))
+        room = await self._manual_short_room(qty, price, cfg)
+        if room:
+            raise ValueError(room)
+        facts = await asyncio.to_thread(_sd_ticker_facts, t)
+        warnings = []
+        soon, edate = await self._earnings_soon(t, cfg.earnings_block_days)
+        if soon:
+            warnings.append(f"Earnings on {edate} -- gap risk is high")
+        exdiv = facts.get("ex_dividend_date") or ""
+        if smir.date_within(exdiv, today, cfg.ex_dividend_block_days):
+            warnings.append(f"Ex-dividend on {exdiv} -- a short owes the dividend")
+        if facts.get("calendar_ok") is False:
+            warnings.append("Yahoo's earnings/dividend dates couldn't be read")
+        if not self._market_pause_active():
+            warnings.append("Long mode -- the bot itself isn't shorting now; this short is still managed like its own")
+        if basis["atr"] is None:
+            warnings.append(f"Too little price history for its normal stop -- the widest one ({stop_pct:.0f}%) is used")
+        is_open, hours = await self._short_hours_now()
+        conf_id = f"short_{t}_{_uuid.uuid4().hex[:8]}"
+        self._manual_short_pending[conf_id] = {
+            "ticker": t, "qty": qty, "atr": atr, "ref_close": ref, "signal_date": basis["signal_date"],
+            "rsi2": basis["rsi2"], "stop_pct": stop_pct, "sector": facts.get("sector") or "",
+            "company": facts.get("company") or t, "created_at": datetime.now()}
+        return {"confirmation_id": conf_id, "ticker": t, "price": price, "shares": qty,
+                "dollars": round(qty * price, 2), "capped": use < dollars, "stop": stop,
+                "stop_pct": round(stop_pct, 2), "max_hold_sessions": smir.max_hold(cfg), "exit_mode": cfg.exit_mode,
+                "warnings": warnings, "market_open": is_open, "hours": hours}
+
+    async def _manual_short_open(self, conf_id: str) -> tuple[bool, str]:
+        """+ Trade's SHORT tab, step 2: the owner confirmed a quote. Every check runs again at the live price, in
+        regular hours only, then _short_open_position (the mirror's own order path, manual=True)."""
+        now = datetime.now()
+        for k in [k for k, v in self._manual_short_pending.items() if (now - v["created_at"]).total_seconds() > 120]:
+            self._manual_short_pending.pop(k, None)
+        p = self._manual_short_pending.pop(conf_id or "", None)
+        if not p or (now - p["created_at"]).total_seconds() > 60:
+            return False, "The quote expired (60 s) -- get a new quote"
+        t = p["ticker"]
+        if t in self._confirm_in_progress:
+            return False, f"Another order for {t} is already going in"
+        self._confirm_in_progress.add(t)
+        try:
+            is_open, hours = await self._short_hours_now()
+            if not is_open:
+                return False, f"The market is closed -- a short can be opened by hand from {hours}"
+            why = await self._manual_short_blocker(t)
+            if why:
+                return False, why
+            price = await self._short_live_price(t)
+            if price <= 0:
+                return False, f"No live price for {t}"
+            cfg = self._short_cfg()
+            qty = int(p["qty"])
+            room = await self._manual_short_room(qty, price, cfg)
+            if room:
+                return False, room
+            await self._sm_log(f"Short by hand requested from + Trade: {qty} shares at market", ticker=t)
+            opened = await self._short_open_position(
+                t, qty, price, cfg, self._now_et().date().isoformat(), atr=p["atr"], ref_close=p["ref_close"],
+                signal_date=p["signal_date"], stop_pct=p["stop_pct"], sector=p["sector"], company=p["company"],
+                vix=(self._short_state or {}).get("vix_close"), rsi2=p["rsi2"],
+                reason="Shorted by hand from + Trade", manual=True)
+            return (True, "") if opened else (False, f"{t} wasn't shorted (see the AI log)")
+        finally:
+            self._confirm_in_progress.discard(t)
 
     async def _short_find_cover_price(self, t: str, b: dict):
         """GitHub #173: a short that went flat some other way (a manual cover at Alpaca, a missed fill) -- the price of
@@ -14995,6 +15217,34 @@ async def manual_buy(payload: dict):
         # pause blocks automatic buys, never a manual one.
         "market_pause_warning": state.market_pause.reason if state._market_pause_active() else None,
     }
+
+
+@app.post("/api/manual-short")
+async def manual_short(payload: dict):
+    """+ Trade's SHORT tab, step 1 (2026-12-08): the quote. Places nothing; the WS confirm_short opens it."""
+    from fastapi import HTTPException
+    try:
+        return await state._manual_short_quote(payload.get("ticker", ""), payload.get("dollars"))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/api/shortable/{ticker}")
+async def shortable(ticker: str):
+    """Can this stock be shorted at Alpaca? (2026-12-08, owner: the research couldn't tell.) One free asset read;
+    the bot shorts easy-to-borrow stocks only."""
+    t = (ticker or "").strip().upper()
+    if not state.broker_connected or not state.order_manager:
+        return {"ticker": t, "error": "Broker not connected"}
+    try:
+        flags = await state.order_manager.broker.get_asset_flags(t)
+    except Exception as e:
+        return {"ticker": t, "error": f"Couldn't ask Alpaca ({e})"}
+    ok = bool(flags.get("tradable") and flags.get("shortable") and flags.get("easy_to_borrow"))
+    text = ("Alpaca will let it be shorted (easy to borrow, no borrow fee)" if ok
+            else "Alpaca won't let it be shorted" if not flags.get("shortable") or not flags.get("tradable")
+            else "Hard to borrow at Alpaca -- the bot only shorts easy-to-borrow stocks")
+    return {"ticker": t, **flags, "can_short": ok, "held_short": t in state._short_book, "text": text}
 
 
 @app.get("/api/keys/masked")
