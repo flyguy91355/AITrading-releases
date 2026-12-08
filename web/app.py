@@ -8215,22 +8215,28 @@ class DashboardState:
             return f"Not enough buying power (${acct.buying_power:,.0f})"
         return ""
 
-    async def _manual_short_quote(self, ticker, dollars) -> dict:
+    async def _manual_short_quote(self, ticker, dollars=None, shares=None) -> dict:
         """+ Trade's SHORT tab, step 1 (2026-12-08, owner: "also in the +trade button i could trade long, no option for
-        shorting", then "Manage like mirror"): what a short of `dollars` would be. Whole shares, the mirror's 3 x ATR
-        buy stop, sized no bigger than the risk rule lets a manual buy be. Places nothing; raises ValueError with the
-        reason it can't. The quote is good for 60 s (_manual_short_open)."""
+        shorting", then "Manage like mirror"): what a short of `dollars` -- or of `shares` (owner: "maybe just make a
+        choice between number of stocks or a price") -- would be. Whole shares only (Alpaca has no fractional
+        shorts), the mirror's 3 x ATR buy stop, sized no bigger than the risk rule lets a manual buy be. Places
+        nothing; raises ValueError with the reason it can't. The quote is good for 60 s (_manual_short_open)."""
         import re as _re
         import uuid as _uuid
         t = str(ticker or "").strip().upper()
         if not _re.fullmatch(r"[A-Z][A-Z.\-]{0,9}", t):
             raise ValueError("Enter a stock symbol")
+        by_shares = shares is not None and shares != ""
         try:
-            dollars = float(dollars)
+            if isinstance(shares if by_shares else dollars, bool):
+                raise ValueError
+            want = float(shares if by_shares else dollars)
         except (TypeError, ValueError):
-            raise ValueError("Enter a dollar amount")
-        if not is_usable_price(dollars) or dollars <= 0:
-            raise ValueError("Enter a dollar amount")
+            raise ValueError("Enter a number of shares" if by_shares else "Enter a dollar amount")
+        if not is_usable_price(want) or want <= 0:
+            raise ValueError("Enter a number of shares" if by_shares else "Enter a dollar amount")
+        if by_shares and want != int(want):
+            raise ValueError("Alpaca shorts whole shares only -- enter a whole number of shares")
         why = await self._manual_short_blocker(t)
         if why:
             raise ValueError(why)
@@ -8245,11 +8251,18 @@ class DashboardState:
         stop = smir.short_stop_price(price, atr, ref, cfg)
         # The manual buy's own cap, mirrored: risk per share is stop - price for a short.
         cap = float(self.risk_manager.calculate_position_size(price, 2 * price - stop, self.portfolio.total_value))
-        use = min(dollars, cap)
-        qty = smir.short_qty(use, price)
-        if qty < 1:
-            raise ValueError(f"One share (${price:.2f}) is more than ${use:,.0f}"
-                             + (" (the most one trade may risk)" if use < dollars else ""))
+        if by_shares:
+            qty = min(int(want), smir.short_qty(cap, price))
+            capped = qty < int(want)
+            if qty < 1:
+                raise ValueError(f"One share (${price:.2f}) is more than ${cap:,.0f} (the most one trade may risk)")
+        else:
+            use = min(want, cap)
+            qty = smir.short_qty(use, price)
+            capped = use < want
+            if qty < 1:
+                raise ValueError(f"One share (${price:.2f}) is more than ${use:,.0f}"
+                                 + (" (the most one trade may risk)" if capped else ""))
         room = await self._manual_short_room(qty, price, cfg)
         if room:
             raise ValueError(room)
@@ -8274,7 +8287,8 @@ class DashboardState:
             "rsi2": basis["rsi2"], "stop_pct": stop_pct, "sector": facts.get("sector") or "",
             "company": facts.get("company") or t, "created_at": datetime.now()}
         return {"confirmation_id": conf_id, "ticker": t, "price": price, "shares": qty,
-                "dollars": round(qty * price, 2), "capped": use < dollars, "stop": stop,
+                "dollars": round(qty * price, 2), "capped": capped, "by": "shares" if by_shares else "dollars",
+                "requested": int(want) if by_shares else want, "stop": stop,
                 "stop_pct": round(stop_pct, 2), "max_hold_sessions": smir.max_hold(cfg), "exit_mode": cfg.exit_mode,
                 "warnings": warnings, "market_open": is_open, "hours": hours}
 
@@ -15224,7 +15238,7 @@ async def manual_short(payload: dict):
     """+ Trade's SHORT tab, step 1 (2026-12-08): the quote. Places nothing; the WS confirm_short opens it."""
     from fastapi import HTTPException
     try:
-        return await state._manual_short_quote(payload.get("ticker", ""), payload.get("dollars"))
+        return await state._manual_short_quote(payload.get("ticker", ""), payload.get("dollars"), payload.get("shares"))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 

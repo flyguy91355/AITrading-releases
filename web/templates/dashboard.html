@@ -1356,7 +1356,8 @@ tbody tr:hover { background: var(--bg-card-hover); }
     </div>
     <div id="manualShortPanel" style="display:none;">
       <div class="trade-field"><label>Ticker</label><input type="text" class="trade-input" id="manualShortTicker" placeholder="NVDA" style="text-transform:uppercase;width:100px;"></div>
-      <div class="trade-field"><label>Dollar Amount</label><input type="number" class="trade-input" id="manualShortDollars" placeholder="500" min="1"></div>
+      <div class="trade-field"><label><select id="manualShortUnit" onchange="manualShortUnitChanged()" title="Short by a dollar amount or by a number of shares" style="background:var(--bg-input);border:1px solid var(--border);color:var(--text-secondary);border-radius:4px;padding:2px 4px;font-size:13px;"><option value="dollars">Dollar Amount</option><option value="shares">Shares</option></select></label><input type="number" class="trade-input" id="manualShortAmount" placeholder="500" min="1"></div>
+      <div id="manualShortUnitNote" style="font-size:11px;color:var(--text-muted);margin-top:6px;">Alpaca shorts whole shares only, so a dollar amount is rounded down to whole shares.</div>
       <div id="manualShortResult" style="font-size:12px;color:var(--text-muted);margin:8px 0;min-height:36px;"></div>
       <div class="trade-actions">
         <button class="confirm-btn" onclick="submitManualShort()">Get Quote</button>
@@ -7641,7 +7642,8 @@ function openManualTradeModal(tab = 'buy', ticker = '') {
   document.getElementById('manualConfirmBtn').style.display = 'none';
   _manualBuyPending = null;
   document.getElementById('manualShortTicker').value = tab === 'short' ? ticker : '';
-  document.getElementById('manualShortDollars').value = '';
+  document.getElementById('manualShortUnit').value = 'dollars';
+  manualShortUnitChanged();
   document.getElementById('manualShortResult').textContent = '';
   document.getElementById('manualShortConfirmBtn').style.display = 'none';
   _manualShortPending = null;
@@ -7756,22 +7758,44 @@ function _manualShortExitText(d) {
   if (d.exit_mode === 'tighten') return `its buy stop tightened as the price falls, bought back after session ${d.max_hold_sessions}`;
   return `its buy stop trailed down each night, bought back after session ${d.max_hold_sessions}`;
 }
+// Dollars or shares (owner, 2026-12-08: "maybe just make a choice between number of stocks or a price"). Either way
+// the short is whole shares: Alpaca has no fractional shorts (a fractional sell is always treated as long).
+function manualShortUnitChanged() {
+  const shares = document.getElementById('manualShortUnit').value === 'shares';
+  const input = document.getElementById('manualShortAmount');
+  input.value = '';
+  input.placeholder = shares ? '10' : '500';
+  input.step = shares ? '1' : 'any';
+  document.getElementById('manualShortUnitNote').textContent = shares
+    ? 'Alpaca shorts whole shares only.'
+    : 'Alpaca shorts whole shares only, so a dollar amount is rounded down to whole shares.';
+  document.getElementById('manualShortResult').textContent = '';
+  document.getElementById('manualShortConfirmBtn').style.display = 'none';
+  _manualShortPending = null;
+}
 async function submitManualShort() {
   const ticker = document.getElementById('manualShortTicker').value.trim().toUpperCase();
-  const dollars = parseFloat(document.getElementById('manualShortDollars').value);
+  const byShares = document.getElementById('manualShortUnit').value === 'shares';
+  const amount = parseFloat(document.getElementById('manualShortAmount').value);
   const resultEl = document.getElementById('manualShortResult');
   const confirmBtn = document.getElementById('manualShortConfirmBtn');
   _manualShortPending = null;
   confirmBtn.style.display = 'none';
-  if (!ticker || !dollars || dollars <= 0) {
+  if (!ticker || !amount || amount <= 0) {
     resultEl.style.color = 'var(--red)';
-    resultEl.textContent = 'Enter a ticker and dollar amount.';
+    resultEl.textContent = byShares ? 'Enter a ticker and number of shares.' : 'Enter a ticker and dollar amount.';
+    return;
+  }
+  if (byShares && !Number.isInteger(amount)) {
+    resultEl.style.color = 'var(--red)';
+    resultEl.textContent = 'Alpaca shorts whole shares only — enter a whole number of shares.';
     return;
   }
   resultEl.style.color = 'var(--text-muted)';
   resultEl.textContent = 'Asking Alpaca…';
   try {
-    const resp = await fetch('/api/manual-short', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ticker, dollars})});
+    const body = byShares ? {ticker, shares: amount} : {ticker, dollars: amount};
+    const resp = await fetch('/api/manual-short', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
     const data = await resp.json();
     if (!resp.ok) {
       resultEl.style.color = 'var(--red)';
@@ -7779,7 +7803,9 @@ async function submitManualShort() {
       return;
     }
     _manualShortPending = data;
-    const cappedNote = data.capped ? ` (capped by risk — requested $${dollars.toFixed(2)})` : '';
+    const cappedNote = !data.capped ? ''
+      : data.by === 'shares' ? ` (capped by risk — requested ${data.requested} shares)`
+      : ` (capped by risk — requested $${amount.toFixed(2)})`;
     const warn = (data.warnings || []).map(w => `<div style="margin-top:8px;padding:8px 10px;background:#78350f;border:1px solid #d97706;border-radius:6px;color:#fde68a;">⚠️ ${_shortEsc(w)}</div>`).join('');
     const closed = data.market_open ? '' : `<div style="margin-top:8px;color:var(--text-muted);">The market is closed — a short can be opened from ${_shortEsc(data.hours)}.</div>`;
     resultEl.style.color = 'var(--text-primary)';
