@@ -1043,6 +1043,7 @@ tbody tr:hover { background: var(--bg-card-hover); }
           <div class="stat-spark" id="sparkDay"></div>
           <span class="stat-vs-market" id="vsMarketDay"></span>
         </div>
+        <div class="stat-annualized" id="dayOpenPnl"></div>
       </div>
       <div class="stat-card" style="cursor:pointer;" onclick="openPerformancePopup('week')">
         <div class="stat-label">Week P/L</div>
@@ -2468,6 +2469,19 @@ function updateMarketPauseBanner(p) {
   }).observe(box);
 })();
 
+// Open positions' P/L (2026-12-08, owner: "the day p/l card to also show current p/l which is the positions p/l
+// sum"): the total of the Open Positions P/L column (each position since it was bought or shorted), longs and shorts
+// together, so it always matches that column. A row without a usable number adds nothing but still counts.
+function openPositionsPnl(positions, shorts) {
+  const rows = [...(positions || []), ...(shorts || [])];
+  let total = 0;
+  for (const r of rows) {
+    const v = Number(r && r.pnl);
+    if (Number.isFinite(v)) total += v;
+  }
+  return { total: Math.round(total * 100) / 100, count: rows.length };
+}
+
 function updatePortfolio(p) {
   _latestPortfolio = p;
   updateDrawdownHaltBanner(p);
@@ -2481,6 +2495,10 @@ function updatePortfolio(p) {
   const dayPct = document.getElementById('dayPnlPct');
   dayPct.textContent = fmtPct(p.day_pnl_pct, true);
   dayPct.className = 'stat-sub ' + pnlCls(p.day_pnl);
+  const openPnl = openPositionsPnl(p.positions, p.short_positions);
+  document.getElementById('dayOpenPnl').innerHTML = openPnl.count
+    ? `Open positions: <span class="${openPnl.total >= 0 ? 'positive' : 'negative'}">${openPnl.total >= 0 ? '+' : '-'}${fmt$(openPnl.total)}</span> (${openPnl.count})`
+    : '';
 
   const totEl = document.getElementById('totalPnl');
   totEl.textContent = fmt$(p.total_pnl, true);
