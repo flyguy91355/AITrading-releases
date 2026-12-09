@@ -8,6 +8,7 @@ import uuid
 from datetime import datetime
 
 import alpaca_trade_api as tradeapi
+import pandas as pd
 
 from src.execution.broker import Broker, Order, OrderSide, OrderType, OrderStatus, AccountInfo
 from src.analytics.composition_benchmark import is_usable_price
@@ -243,6 +244,11 @@ class AlpacaBroker(Broker):
             # Alpaca requires DAY (not GTC) for fractional quantities
             kwargs["time_in_force"] = "day" if order.quantity % 1 != 0 else "gtc"
             kwargs["limit_price"] = str(round(order.limit_price, 2))
+            if order.extended_hours:
+                # Outside regular hours Alpaca takes only limit orders, DAY (or GTC), with extended_hours=true; one
+                # flag covers pre-market, after-hours and the overnight session (paper-tested 2026-12-08).
+                kwargs["time_in_force"] = "day"
+                kwargs["extended_hours"] = True
 
         elif order.order_type == OrderType.STOP:
             kwargs["type"] = "stop"
@@ -566,6 +572,26 @@ class AlpacaBroker(Broker):
         except Exception as e:
             logger.warning("get_portfolio_history failed: %s", e)
             return []
+
+    async def get_latest_trades(self, tickers: list[str], feed: str = "delayed_sip") -> dict[str, tuple[float, datetime]]:
+        """The latest trade's price and time (tz-aware) per ticker, in ONE data-API call. Default feed: Alpaca's free
+        15-minute-delayed full-market (SIP) trades, which this plan can read outside regular hours (the free IEX
+        feed shows the 4 pm quotes all night; real-time SIP is refused: 2026-12-08 probes). A ticker with no trade
+        or an unusable price is left out. Errors propagate (a failed read must never look like a price)."""
+        if not tickers:
+            return {}
+        raw = await self._call_with_rate_limit_retry(self.api.get_latest_trades, list(tickers), feed=feed)
+        out: dict[str, tuple[float, datetime]] = {}
+        for t, tr in (raw or {}).items():
+            price = getattr(tr, "price", None)
+            ts = getattr(tr, "timestamp", None)
+            if tr is None or ts is None or not is_usable_price(price) or float(price) <= 0:
+                continue
+            when = pd.Timestamp(ts).floor("us").to_pydatetime()   # no nanosecond-drop warning
+            if when.tzinfo is None:
+                continue
+            out[t] = (float(price), when)
+        return out
 
     async def get_quote(self, ticker: str) -> float | None:
         """Latest Alpaca quote price (ask, falling back to bid), or None if neither is

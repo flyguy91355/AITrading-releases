@@ -754,6 +754,44 @@ input[type=time].setting-input { font-family: monospace; }
       </div>
       <div class="setting-row">
         <div>
+          <div class="setting-label">Short Mirror: Own Stop Outside Regular Hours <button type="button" class="info-btn" onclick="showInfo(event,'Alpaca never triggers a resting stop outside 9:30-4:00, but stocks now trade from 4:00 am to 8:00 pm and overnight. On: outside regular hours the bot reads each short\'s latest trade once a minute (Alpaca\'s free prices, 15 minutes late). Two new trades in a row over the short\'s stop: it cancels the resting stop and buys the short back itself with a limit order. Two trades back under the stop: the stop goes back. Still running at 9:35: bought back at market. Off: shorts wait for the open, as before.')">i</button></div>
+          <div class="setting-desc">Buy a short back when the price stays over its stop after hours</div>
+        </div>
+        <select class="setting-input" name="short_mirror.after_hours_stop">
+          <option value="true" {% if cfg.short_mirror.after_hours_stop in (true, "true", "True") %}selected{% endif %}>Enabled</option>
+          <option value="false" {% if cfg.short_mirror.after_hours_stop not in (true, "true", "True") %}selected{% endif %}>Disabled</option>
+        </select>
+        <div class="default-label">default<br><span class="default-val">On</span></div>
+      </div>
+      <div class="setting-row">
+        <div>
+          <div class="setting-label">Short Mirror: Limit Over Last Trade % <button type="button" class="info-btn" onclick="showInfo(event,'The after-hours buy-back is a limit order: it fills at the best price up to this much over the last trade. 3% because the prices are 15 minutes old.')">i</button></div>
+          <div class="setting-desc">First after-hours buy-back limit, over the last trade</div>
+        </div>
+        <input type="number" class="setting-input" name="short_mirror.after_hours_limit_pct"
+               value="{{ cfg.short_mirror.after_hours_limit_pct }}" min="0" max="50" step="0.5">
+        <div class="default-label">default<br><span class="default-val">3%</span></div>
+      </div>
+      <div class="setting-row">
+        <div>
+          <div class="setting-label">Short Mirror: Raise Each Minute % <button type="button" class="info-btn" onclick="showInfo(event,'Each minute the buy-back limit is not filled, it is cancelled and sent again this much higher, up to the highest limit below.')">i</button></div>
+          <div class="setting-desc">How much the unfilled after-hours limit rises each minute</div>
+        </div>
+        <input type="number" class="setting-input" name="short_mirror.after_hours_step_pct"
+               value="{{ cfg.short_mirror.after_hours_step_pct }}" min="0" max="50" step="0.5">
+        <div class="default-label">default<br><span class="default-val">2%</span></div>
+      </div>
+      <div class="setting-row">
+        <div>
+          <div class="setting-label">Short Mirror: Highest Limit % <button type="button" class="info-btn" onclick="showInfo(event,'The after-hours buy-back never pays more than this over the last trade, so an empty order book can\'t fill it at a silly price. If the price runs past it, the limit keeps waiting at this price and the open buys the short back at market.')">i</button></div>
+          <div class="setting-desc">Cap on the after-hours buy-back limit, over the last trade</div>
+        </div>
+        <input type="number" class="setting-input" name="short_mirror.after_hours_cap_pct"
+               value="{{ cfg.short_mirror.after_hours_cap_pct }}" min="0" max="50" step="0.5">
+        <div class="default-label">default<br><span class="default-val">15%</span></div>
+      </div>
+      <div class="setting-row">
+        <div>
           <div class="setting-label">Long-Term Trend Period (days) <button type="button" class="info-btn" onclick="showInfo(event,'The long-term average both strategies use for up and down. 250 since 2026-12-01: in the 2016-2026 backtest 200 to 300 days were all close, 250-300 with the strict test had the smallest drawdowns, and 100 was clearly worst. It also sets the basic over/under-the-average test.')">i</button></div>
           <div class="setting-desc">Days in the long-term average</div>
         </div>
@@ -1852,6 +1890,10 @@ const DEFAULTS = {
   'short_mirror.strict_trend': 'true',
   'short_mirror.long_mode_lock': 'true',
   'short_mirror.long_mode_lock_pct': 75,
+  'short_mirror.after_hours_stop': 'true',
+  'short_mirror.after_hours_limit_pct': 3,
+  'short_mirror.after_hours_step_pct': 2,
+  'short_mirror.after_hours_cap_pct': 15,
   'trend.period': 250,
   'trend.fast_period': 50,
   'trend.slope_sessions': 20,

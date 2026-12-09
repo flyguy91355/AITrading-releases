@@ -133,6 +133,7 @@ from src.decision.market_pause import (
 )
 import src.strategy.stress_dip as sdip
 import src.strategy.short_mirror as smir
+import src.strategy.after_hours_stop as ahs
 import src.strategy.volume_profile as vprof
 import src.execution.broker_match as bmatch
 from src.execution.order_manager import OrderManager, _is_regular_trading_hours
@@ -2441,6 +2442,8 @@ class DashboardState:
         # regular hours (ticker -> "date|price"), so a refused move isn't re-sent every tick before the open.
         self._short_lock_retry_at: datetime | None = None
         self._short_move_refused: dict[str, str] = {}
+        # The bot's own stop outside regular hours (2026-12-08): when the delayed prices were last read (once a minute).
+        self._short_ah_read_at: datetime | None = None
         self._stress_dip_logged: set[str] = set()
         self._market_live_readings: MarketReadings | None = None
         # The dashboard market graph's source (2026-11-21): the close check's own finished
@@ -7407,6 +7410,7 @@ class DashboardState:
         om = self.order_manager
         return (set(self._short_opening) | set(self._short_covering) | set(self._pending_buy_reservations)
                 | {t for t, b in self._stress_dip_book.items() if b.get("pending")}
+                | {t for t, b in self._short_book.items() if (b.get("ah") or {}).get("chasing")}
                 | set(getattr(om, "_pending_stops", {}) or {}))
 
     async def _broker_match_check(self, symbol: str | None = None, delay_s: float = 0.0,
@@ -7567,6 +7571,11 @@ class DashboardState:
                     await self._short_long_mode_lock(sessions, today, hhmm)
                 if self.broker_connected and self.order_manager:
                     await self._short_monitor(sessions, today, hhmm)
+                    if self._short_book:
+                        try:        # its trouble must never skip the session-20 time exit below
+                            await self._short_after_hours(sessions, today, hhmm)
+                        except Exception as e:
+                            logger.warning("Short mirror: after-hours stop step failed: %s", e)
                     if self._short_book and smir.exit_window_open(sessions, today, hhmm, cfg):
                         await self._short_exits(today, sessions)
             except Exception as e:
@@ -8012,6 +8021,8 @@ class DashboardState:
             return False
         if self._short_book[t].get("cover_order_id"):
             return False      # an earlier buy-back is still unconfirmed: the monitor settles it first
+        if (self._short_book[t].get("ah") or {}).get("chasing"):
+            return False      # an after-hours buy-back limit is running: _short_after_hours owns this short
         self._short_covering.add(t)
         broker = self.order_manager.broker
         import uuid as _uuid
@@ -8105,6 +8116,354 @@ class DashboardState:
             return False
         finally:
             self._short_covering.discard(t)
+
+    # ---------------------------------------------------------------- the bot's own stop outside regular hours
+
+    def _short_ah_cfg(self) -> "ahs.AfterHoursConfig":
+        return ahs.after_hours_cfg(self.config.get("short_mirror"))
+
+    async def _short_after_hours(self, sessions: list[dict], today: str, hhmm: str) -> None:
+        """The bot's own stop outside regular hours (2026-12-08, owner: "since the market is open but the brokers wont
+        use stops, we will use the stops from the bot.. and just cover when needed"). Neither broker triggers a
+        resting stop outside 9:30-4:00, so from 4:00 am to the open, from the close to 8:00 pm and overnight, once a
+        minute: every short's latest trade (Alpaca's free 15-minute-delayed full-market feed) against its own stop
+        (smir.effective_stop). Two NEW trades in a row over it (owner's choice B) start a buy-back: the resting stop
+        cancelled (confirmed), then an extended-hours limit buy for all the shares, re-priced each minute unfilled
+        (ahs.limit_price). Two trades back at or under it end the chase and put the stop back. From open + 5 a chase
+        still running hands over to _short_cover (market). State: book["ah"], saved, so a restart settles the saved
+        order before anything new goes in. Design: docs/superpowers/specs/2026-12-08-after-hours-short-stops-design.md."""
+        now = datetime.now()
+        if self._short_ah_read_at is not None and (now - self._short_ah_read_at).total_seconds() < ahs.READ_EVERY_S:
+            return
+        self._short_ah_read_at = now
+        try:
+            cfg = self._short_ah_cfg()
+        except ValueError as e:
+            cfg = ahs.after_hours_cfg(None)
+            await self._sm_log(f"After-hours stop settings unreadable ({e}) -- using the defaults", "error",
+                               once_key=f"ah-cfg-{today}")
+        s_today = sdip.session_for(sessions, today)
+        tomorrow = (date.fromisoformat(today) + timedelta(days=1)).isoformat()
+        window = ahs.outside_session(bool(s_today), s_today["open"] if s_today else None,
+                                     s_today["close"] if s_today else None,
+                                     sdip.session_for(sessions, tomorrow) is not None, hhmm)
+        regular = bool(s_today and s_today["open"] <= hhmm < s_today["close"]) and self._is_market_open()
+        settled = regular and smir.open_settled(sessions, today, hhmm, self._short_cfg())
+        mine = [t for t in self._short_book if t not in self._short_covering and t not in self._short_opening]
+        changed = False
+        if not cfg.enabled:
+            # Switched off: a buy-back still running ends and the resting stop goes back. Nothing new starts.
+            for t in mine:
+                ah = (self._short_book.get(t) or {}).get("ah") or {}
+                if not ah.get("chasing"):
+                    continue
+                await self._sm_log("After-hours stop switched off -- ending the buy-back and putting the buy stop "
+                                   "back", "warning", ticker=t)
+                self._short_covering.add(t)
+                try:
+                    if await self._short_ah_end_limit(t) and t in self._short_book:
+                        self._short_book[t]["ah"] = {**ahs.new_state(), "last_t": ah.get("last_t")}
+                        await asyncio.to_thread(_save_short_mirror_book, dict(self._short_book))
+                        await self._short_place_stop(t)
+                finally:
+                    self._short_covering.discard(t)
+            return
+        trades: dict = {}
+        if window is not None and mine:
+            try:
+                trades = await self.order_manager.broker.get_latest_trades(mine)
+                await self._sm_log(f"After-hours stop watch on ({window}): {len(mine)} short(s), on Alpaca's "
+                                   f"15-minute-delayed prices", once_key=f"ah-on-{today}-{window}")
+            except Exception as e:
+                # A failed read never triggers anything; a buy-back already running still steps below.
+                logger.warning("Short mirror: after-hours price read failed: %s", e)
+                await self._sm_log(f"After-hours stop watch: couldn't read Alpaca's delayed prices ({e}) -- no "
+                                   f"readings this minute", "warning", once_key=f"ah-read-{today}-{hhmm[:4]}")
+        for t in mine:
+            b = self._short_book.get(t)
+            if b is None:
+                continue
+            old = b.get("ah") or ahs.new_state()
+            ah = dict(old)
+            if window is not None and t in trades:
+                px, when = trades[t]
+                ah = ahs.count_reading(ah, px, when, smir.effective_stop(b))
+            elif window is None and not ah.get("chasing") and (ah.get("over") or ah.get("under")):
+                # Regular hours (the broker's stop has the job) or no trading: a count doesn't carry over. The last
+                # trade's time stays, so the same trade never counts twice.
+                ah = {**ah, "over": 0, "under": 0}
+            if ah != old:
+                b["ah"] = ah
+                changed = True
+            if ah.get("chasing"):
+                await self._short_ah_step(t, window, regular, settled, today)
+            elif window is not None and ahs.should_start(ah) and not b.get("cover_order_id"):
+                await self._short_ah_start(t, window)
+        if changed:
+            await asyncio.to_thread(_save_short_mirror_book, dict(self._short_book))
+
+    async def _short_ah_start(self, t: str, window: str) -> None:
+        """Two new trades over the stop outside regular hours: cancel the resting buy stop and wait for Alpaca to
+        confirm it (never two buy orders at once: they flip the short into a long), then a limit buy for the real
+        shares short."""
+        if t in self._short_covering or t not in self._short_book:
+            return
+        b = self._short_book[t]
+        if b.get("cover_order_id"):
+            return      # an earlier buy-back is still unconfirmed: the monitor settles it first
+        broker = self.order_manager.broker
+        self._short_covering.add(t)
+        try:
+            stop = smir.effective_stop(b)
+            px = float((b.get("ah") or {}).get("px") or 0.0)
+            sid = b.get("stop_order_id")
+            if sid:
+                await broker.cancel_order(sid)
+                st = await self._short_wait_terminal(sid, 15)
+                if st is not None and st.status == OrderStatus.FILLED:
+                    await self._short_record_close(t, st.filled_price, st.filled_quantity, "buy stop filled")
+                    return
+                if st is None or st.status not in (OrderStatus.CANCELLED, OrderStatus.EXPIRED, OrderStatus.REJECTED):
+                    await self._sm_log(f"Over the stop outside regular hours, but the buy stop hasn't confirmed "
+                                       f"cancelled ({getattr(st, 'status', None)}) -- no limit goes in; retrying next "
+                                       f"minute", "warning", ticker=t, once_key=f"ah-stopwait-{t}-{sid}")
+                    return
+                part0 = int(round(float(getattr(st, "filled_quantity", 0) or 0)))
+                if part0 > 0 and getattr(st, "filled_price", None):
+                    await self._short_record_partial(t, st.filled_price, part0, "buy stop filled")
+                    b["qty"] = max(0, int(b["qty"]) - part0)
+                b["stop_order_id"] = None
+                await asyncio.to_thread(_save_short_mirror_book, dict(self._short_book))
+            sent = await self._short_ah_send(t, window, 0)
+            if sent is not None:
+                qty, limit = sent
+                msg = (f"Over the stop outside regular hours: buying back {qty} @ limit ${limit:.2f} (last trade "
+                       f"${px:.2f}, stop ${stop:.2f})")
+                await self._sm_log(msg, "warning", ticker=t)
+                asyncio.create_task(_notify(f"BUY BACK {t} (outside regular hours)", msg, priority="high",
+                                            tags="warning"))
+        except Exception as e:
+            await self._sm_log(f"After-hours buy-back failed: {e}", "error", ticker=t)
+        finally:
+            self._short_covering.discard(t)
+
+    async def _short_ah_send(self, t: str, window: str | None, attempt: int) -> tuple[int, float] | None:
+        """Re-read the real position, then a limit buy for exactly the shares short at the last trade + the
+        attempt's percent (ahs.limit_price). Returns (shares, limit) once Alpaca has it, else None. A submit that
+        raised is looked up by its client id before anything else (it may have reached Alpaca); refused -> the
+        resting stop goes back. The caller holds _short_covering."""
+        b = self._short_book.get(t)
+        if b is None:
+            return None
+        ah = b.get("ah") or ahs.new_state()
+        broker = self.order_manager.broker
+        import uuid as _uuid
+        try:
+            pos = await broker.get_position(t)
+        except Exception as e:
+            # "couldn't ask" is never "flat": put the stop back, the next readings decide again.
+            await self._sm_log(f"Couldn't read the {t} position ({e}) -- putting the buy stop back", "error", ticker=t)
+            b["ah"] = {**ahs.new_state(), "last_t": ah.get("last_t")}
+            await asyncio.to_thread(_save_short_mirror_book, dict(self._short_book))
+            await self._short_place_stop(t)
+            return None
+        if pos is None or float(pos.get("shares", 0)) >= 0:
+            await self._short_record_close(t, None, b["qty"], f"{ahs.REASON} -- already flat at the broker")
+            return None
+        qty = int(round(abs(float(pos["shares"]))))
+        if int(b.get("qty") or 0) > 0:
+            # The book was lowered from the orders' own confirmed fills; a position read can lag behind them.
+            qty = min(qty, int(b["qty"]))
+        b["qty"] = qty
+        try:
+            cfg = self._short_ah_cfg()
+        except ValueError:
+            cfg = ahs.after_hours_cfg(None)
+        px = float(ah.get("px") or 0.0)
+        limit = ahs.limit_price(px, attempt, cfg)
+        cid = f"short-ahcover-{t}-{_uuid.uuid4().hex[:8]}"
+        self._short_hold_peak()
+        # Written down BEFORE it is sent: a restart inside submit_order (an Apply Update) finds the order by its
+        # client id first (_short_ah_step), and never sends a second limit beside an untracked one.
+        b["ah"] = {**ah, "chasing": True, "order_id": None, "order_cid": cid,
+                   "sent_at": datetime.now().isoformat(timespec="seconds"), "attempt": attempt}
+        await asyncio.to_thread(_save_short_mirror_book, dict(self._short_book))
+        order, why = None, None
+        try:
+            order = await broker.submit_order(_BrokerOrder(
+                ticker=t, side=_OrderSide.BUY, order_type=_OrderType.LIMIT, quantity=qty, limit_price=limit,
+                extended_hours=window is not None, client_order_id=cid))
+        except Exception as e:
+            why = str(e)
+            try:
+                order = await broker.get_order_by_client_id(cid)
+            except Exception as e2:
+                # It may or may not be at Alpaca: no stop and no new order until that's known (asked again next minute).
+                b["ah"] = {**ah, "chasing": True, "order_id": None, "order_cid": cid,
+                           "sent_at": datetime.now().isoformat(timespec="seconds"), "attempt": attempt}
+                await asyncio.to_thread(_save_short_mirror_book, dict(self._short_book))
+                await self._sm_log(f"The buy-back limit's submit failed ({e}) and Alpaca couldn't be asked whether it "
+                                   f"arrived ({e2}) -- nothing new goes in until it's known", "error", ticker=t)
+                return None
+        if order is not None and order.status in (OrderStatus.REJECTED, OrderStatus.CANCELLED, OrderStatus.EXPIRED):
+            why, order = f"order {order.status.value}", None
+        if order is None:
+            await self._sm_log(f"Alpaca refused the buy-back limit {qty} @ ${limit:.2f} ({why}) -- putting the buy "
+                               f"stop back", "error", ticker=t)
+            b["ah"] = {**ahs.new_state(), "last_t": ah.get("last_t")}
+            await asyncio.to_thread(_save_short_mirror_book, dict(self._short_book))
+            await self._short_place_stop(t)
+            return None
+        b["ah"] = {**ah, "chasing": True, "order_id": order.broker_order_id, "order_cid": None,
+                   "sent_at": datetime.now().isoformat(timespec="seconds"), "attempt": attempt}
+        await asyncio.to_thread(_save_short_mirror_book, dict(self._short_book))
+        if attempt > 0:
+            await self._sm_log(f"Buy-back limit re-sent: {qty} @ ${limit:.2f} (last trade ${px:.2f})", "warning",
+                               ticker=t, once_key=f"ah-send-{t}-{qty}-{limit:.2f}")
+        return qty, limit
+
+    async def _short_ah_step(self, t: str, window: str | None, regular: bool, settled: bool,
+                             today: str | None = None) -> None:
+        """One minute of a running buy-back. Filled -> the close is recorded. Ended by Alpaca (a DAY order at a
+        session edge) -> any part recorded, then re-sent. Live and a minute old -> cancelled (confirmed) and re-sent
+        higher. Two trades back under the stop -> the resting stop goes back (refused: keep chasing). Regular hours
+        from open + 5 -> hand over to _short_cover (market). Closed for the weekend -> the stop goes back."""
+        b = self._short_book.get(t)
+        if b is None or t in self._short_covering:
+            return
+        broker = self.order_manager.broker
+        self._short_covering.add(t)
+        try:
+            ah = b.get("ah") or ahs.new_state()
+            oid = ah.get("order_id")
+            if not oid and ah.get("order_cid"):
+                # A submit that raised: find out whether it reached Alpaca before anything else goes in.
+                try:
+                    found = await broker.get_order_by_client_id(ah["order_cid"])
+                except Exception as e:
+                    await self._sm_log(f"Still can't tell whether the last buy-back limit reached Alpaca ({e}) -- "
+                                       f"nothing new goes in until it can", "error", ticker=t,
+                                       once_key=f"ah-cid-{ah['order_cid']}")
+                    return
+                ah = {**ah, "order_cid": None, "order_id": found.broker_order_id if found else None}
+                b["ah"] = ah
+                await asyncio.to_thread(_save_short_mirror_book, dict(self._short_book))
+                oid = ah["order_id"]
+            live = False
+            if oid:
+                try:
+                    o = await broker.get_order_status(oid)
+                except Exception:
+                    return          # can't tell: nothing new goes in
+                if o.status == OrderStatus.FILLED:
+                    await self._short_record_close(t, o.filled_price, o.filled_quantity, ahs.REASON)
+                    return
+                if o.status in (OrderStatus.CANCELLED, OrderStatus.EXPIRED, OrderStatus.REJECTED):
+                    part = int(round(float(getattr(o, "filled_quantity", 0) or 0)))
+                    if part > 0 and getattr(o, "filled_price", None):
+                        await self._short_record_partial(t, o.filled_price, part, ahs.REASON)
+                        b["qty"] = max(0, int(b["qty"]) - part)
+                    ah = {**ah, "order_id": None}
+                    b["ah"] = ah
+                    await asyncio.to_thread(_save_short_mirror_book, dict(self._short_book))
+                else:
+                    live = True
+            if settled:
+                # Open + 5: the regular-hours path takes over and buys it back at market, as before.
+                if live and not await self._short_ah_end_limit(t):
+                    return
+                if t not in self._short_book:
+                    return
+                b["ah"] = {**ahs.new_state(), "last_t": ah.get("last_t")}
+                await asyncio.to_thread(_save_short_mirror_book, dict(self._short_book))
+                self._short_covering.discard(t)
+                await self._short_cover(t, f"{ahs.REASON} -- not filled by the open, bought back at market")
+                return
+            if live:
+                try:
+                    age = (datetime.now() - datetime.fromisoformat(str(ah.get("sent_at")))).total_seconds()
+                except (TypeError, ValueError):
+                    age = 1e9
+                if window is None and not ahs.should_stop(ah):
+                    return          # 9:30-9:35: the DAY extended-hours limit keeps working until the hand-over
+                if not ahs.should_stop(ah) and age < ahs.RESEND_AFTER_S:
+                    return
+                if not await self._short_ah_end_limit(t):
+                    return
+                ah = b.get("ah") or ah
+            no_window = window is None and not regular
+            if no_window and today and ah.get("putback_tried") == today:
+                return              # refused today already: once a day until a window opens (no resubmitting)
+            if ahs.should_stop(ah) or no_window:
+                # Back under the stop (or no trading window left: the weekend or a holiday): the resting stop goes back.
+                if await self._short_place_stop(t):
+                    b["ah"] = {**ahs.new_state(), "last_t": ah.get("last_t")}
+                    await asyncio.to_thread(_save_short_mirror_book, dict(self._short_book))
+                    await self._sm_log("Back under the stop -- the buy stop is back and the buy-back ended"
+                                       if window is not None else
+                                       "No trading until the next session -- the buy stop is back and the buy-back "
+                                       "ended", ticker=t)
+                    return
+                if window is None:
+                    if no_window and today:
+                        b["ah"] = {**ah, "putback_tried": today}
+                        await asyncio.to_thread(_save_short_mirror_book, dict(self._short_book))
+                    return          # nothing can be sent now; the next window picks it up again
+                # Refused (Alpaca's own price is over the stop): keep chasing; two more readings under try again.
+                ah = {**ah, "under": 0}
+                b["ah"] = ah
+            if window is None:
+                return              # 9:30-9:35: the hand-over at open + 5 buys it back at market
+            await self._short_ah_send(t, window, int(ah.get("attempt") or 0) + 1)
+        except Exception as e:
+            await self._sm_log(f"After-hours buy-back step failed: {e}", "error", ticker=t)
+        finally:
+            self._short_covering.discard(t)
+
+    async def _short_ah_end_limit(self, t: str) -> bool:
+        """Cancel the running buy-back limit and wait for Alpaca to confirm it. True once it is gone (any part that
+        filled is recorded and the book's share count lowered); False when the short closed (it filled) or the cancel
+        can't be confirmed -- then it parks in cover_order_id (no stop or other buy goes in until the monitor settles
+        it) and the chase ends. The caller holds _short_covering."""
+        b = self._short_book.get(t)
+        if b is None:
+            return False
+        ah = b.get("ah") or ahs.new_state()
+        oid = ah.get("order_id")
+        broker = self.order_manager.broker
+        if not oid and ah.get("order_cid"):
+            # A submit that raised: ask Alpaca whether it arrived; "couldn't ask" is never "gone".
+            try:
+                found = await broker.get_order_by_client_id(ah["order_cid"])
+            except Exception:
+                return False
+            oid = found.broker_order_id if found else None
+            ah = {**ah, "order_cid": None, "order_id": oid}
+            b["ah"] = ah
+        if not oid:
+            return True
+        try:
+            await broker.cancel_order(oid)
+        except Exception:
+            pass
+        o = await self._short_wait_terminal(oid, 15)
+        if o is not None and o.status == OrderStatus.FILLED:
+            await self._short_record_close(t, o.filled_price, o.filled_quantity, ahs.REASON)
+            return False
+        if o is None or o.status not in (OrderStatus.CANCELLED, OrderStatus.EXPIRED, OrderStatus.REJECTED):
+            b["cover_order_id"] = oid
+            b["ah"] = {**ahs.new_state(), "last_t": ah.get("last_t")}
+            await asyncio.to_thread(_save_short_mirror_book, dict(self._short_book))
+            await self._sm_log(f"Couldn't confirm the buy-back limit cancelled ({getattr(o, 'status', None)}) -- no "
+                               f"other buy order goes in; the next check settles it first", "error", ticker=t)
+            return False
+        part = int(round(float(getattr(o, "filled_quantity", 0) or 0)))
+        if part > 0 and getattr(o, "filled_price", None):
+            await self._short_record_partial(t, o.filled_price, part, ahs.REASON)
+            b["qty"] = max(0, int(b["qty"]) - part)
+        b["ah"] = {**ah, "order_id": None}
+        await asyncio.to_thread(_save_short_mirror_book, dict(self._short_book))
+        return True
 
     async def _manual_short_cover(self, t: str) -> tuple[bool, str]:
         """The owner ends a short by hand from the dashboard (2026-12-02, owner: "on aitrading i can not
@@ -8468,6 +8827,8 @@ class DashboardState:
         for t, b in list(self._short_book.items()):
             if t in self._short_covering or t in self._short_opening:
                 continue
+            if (b.get("ah") or {}).get("chasing"):
+                continue          # an after-hours buy-back limit is running: no stop goes in beside it
             coid = b.get("cover_order_id")
             if coid:
                 # A buy-back whose state couldn't be confirmed (2026-12-02 review): settle it before anything else
@@ -12560,7 +12921,9 @@ async def settings_page():
     # Dip-buyer / short mirror / volume profile (2026-11-28: pick order + tightening trail). The
     # live settings.yaml usually lacks these sections (Apply Update never touches it), so every
     # field shows its CODE default -- a blank would render a wrong select and confuse a save.
-    for section, defaults in (("stress_dip", sdip.STRESS_DIP_DEFAULTS), ("short_mirror", smir.SHORT_MIRROR_DEFAULTS),
+    # The short mirror's section also carries the after-hours stop's keys (ahs.AH_DEFAULTS, 2026-12-08).
+    for section, defaults in (("stress_dip", sdip.STRESS_DIP_DEFAULTS),
+                              ("short_mirror", {**smir.SHORT_MIRROR_DEFAULTS, **ahs.AH_DEFAULTS}),
                               ("volume_profile", vprof.VOLUME_PROFILE_DEFAULTS), ("trend", sdip.TREND_DEFAULTS)):
         sub = _NS()
         merged = dict(defaults)
@@ -12780,6 +13143,11 @@ async def save_settings(payload: dict):
         # Long-mode lock (2026-12-01).
         "short_mirror.long_mode_lock": lambda v: v == "true",
         "short_mirror.long_mode_lock_pct": smir.coerce_lock_pct,
+        # The bot's own stop outside regular hours (2026-12-08).
+        "short_mirror.after_hours_stop": lambda v: v == "true",
+        "short_mirror.after_hours_limit_pct": ahs.coerce_pct,
+        "short_mirror.after_hours_step_pct": ahs.coerce_pct,
+        "short_mirror.after_hours_cap_pct": ahs.coerce_pct,
         "trend.period": sdip.coerce_trend_period,
         "trend.fast_period": sdip.coerce_trend_fast,
         "trend.slope_sessions": sdip.coerce_trend_slope,
