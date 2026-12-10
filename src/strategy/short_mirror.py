@@ -371,6 +371,31 @@ def unknown_shorts(positions: list[dict], book: dict, in_flight: set | frozenset
                   and p["ticker"] not in book and p["ticker"] not in in_flight)
 
 
+def book_shorts_all_present(positions: list[dict], book: dict) -> bool:
+    """True when every short in the book is in this positions read, short its booked share count.
+    2026-12-10 (~2:59-3:11 ET): Alpaca's positions read came back without any of the 19 shorts while its cash still
+    held their sale proceeds. A read like that values the account $7,707 too high, so it must never set the peak."""
+    held: dict[str, float] = {}
+    for p in positions:
+        if _finite(p.get("shares")):
+            held[p["ticker"]] = float(p["shares"])
+    for t, b in book.items():
+        q = held.get(t)
+        if q is None or abs(q + float(b.get("qty") or 0)) > 1e-6:
+            return False
+    return True
+
+
+def latest_cover_fill(orders: list[dict], ticker: str, since: str) -> dict | None:
+    """The latest filled buy of `ticker` since the short opened, or None. `orders` are broker.get_closed_orders rows;
+    `since` is the book's "at" (compared by date, as filled_at is UTC and "at" is the box's clock). A short only
+    closes through a buy, so with none here Alpaca's "no position" is a read glitch (2026-12-10), not a close."""
+    buys = [o for o in orders if o.get("symbol") == ticker and str(o.get("side", "")).lower().endswith("buy")
+            and o.get("filled_avg_price") and str(o.get("filled_at") or "") >= str(since or "")[:10]]
+    buys.sort(key=lambda o: str(o.get("filled_at") or ""))
+    return buys[-1] if buys else None
+
+
 def gross_exposure_ok(long_value: float, short_value: float, new_short_value: float, equity: float,
                       cap_pct: float) -> bool:
     """GitHub #169: True when longs + shorts + the new short stay at or under cap_pct of equity. Unknown or

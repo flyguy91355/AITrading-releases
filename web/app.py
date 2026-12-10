@@ -2442,6 +2442,8 @@ class DashboardState:
         # regular hours (ticker -> "date|price"), so a refused move isn't re-sent every tick before the open.
         self._short_lock_retry_at: datetime | None = None
         self._short_move_refused: dict[str, str] = {}
+        # 2026-12-10: Alpaca's reason for the last buy stop _short_place_stop couldn't place (read right after it).
+        self._short_place_error: str = ""
         # The bot's own stop outside regular hours (2026-12-08): when the delayed prices were last read (once a minute).
         self._short_ah_read_at: datetime | None = None
         self._stress_dip_logged: set[str] = set()
@@ -7951,8 +7953,11 @@ class DashboardState:
         part of it behind the short book's back."""
         return t in self._short_book or t in self._short_opening
 
-    async def _short_place_stop(self, t: str) -> bool:
-        """A GTC BUY STOP for the whole short (Alpaca: GTC allowed for whole-share stops)."""
+    async def _short_place_stop(self, t: str, refused_note: str | None = None, once_key: str | None = None) -> bool:
+        """A GTC BUY STOP for the whole short (Alpaca: GTC allowed for whole-share stops). refused_note replaces the
+        "bought back instead" text when Alpaca refuses the stop as under its quote and the caller won't buy back
+        (2026-12-10); Alpaca's reason is left in self._short_place_error."""
+        self._short_place_error = ""
         b = self._short_book.get(t)
         if not b:
             return False
@@ -7971,9 +7976,13 @@ class DashboardState:
             await self._sm_log(f"Buy stop placed: {int(b['qty'])} @ ${stop_px:.2f}", ticker=t)
             return True
         except Exception as e:
-            why = (" -- the price is already over it, so the short is bought back instead"
-                   if "greater than current price" in str(e) else "")
-            await self._sm_log(f"Buy stop ${smir.effective_stop(b):.2f} could not be placed: {e}{why}", "error", ticker=t)
+            self._short_place_error = str(e)
+            why = ""
+            if "greater than current price" in str(e):
+                why = (refused_note if refused_note is not None
+                       else " -- the price is already over it, so the short is bought back instead")
+            await self._sm_log(f"Buy stop ${smir.effective_stop(b):.2f} could not be placed: {e}{why}", "error", ticker=t,
+                               once_key=once_key)
             return False
 
     async def _short_record_close(self, t: str, price, qty, reason: str) -> None:
@@ -8696,17 +8705,17 @@ class DashboardState:
             orders = await self.order_manager.broker.get_closed_orders([t])
         except Exception:
             return None
-        since = str(b.get("at") or "")
-        buys = [o for o in orders if o.get("symbol") == t and str(o.get("side", "")).lower().endswith("buy")
-                and o.get("filled_avg_price") and str(o.get("filled_at") or "") >= since[:10]]
-        buys.sort(key=lambda o: str(o.get("filled_at") or ""))
-        return buys[-1]["filled_avg_price"] if buys else None
+        fill = smir.latest_cover_fill(orders, t, str(b.get("at") or ""))
+        return fill["filled_avg_price"] if fill else None
 
     async def _short_peak_from_snapshot(self, before: list[dict]) -> None:
         """GitHub #181 (2026-12-02): the peak used to stay frozen the whole time any short was open (up to 20
         sessions). Here cash is read between two positions reads; only when no share count changed across them and
         the bot's long book matches Alpaca's does the peak ratchet, so a half-updated value can't set a phantom
-        peak. Skipped while a short order is in flight."""
+        peak. Skipped while a short order is in flight.
+        2026-12-10: both reads must also hold every short in the book. From ~2:59 to 3:11 ET Alpaca's positions read
+        came back without any of the 19 shorts; both reads agreed, cash still held the short proceeds, and the peak
+        jumped to $18,018 against real equity of $10,311 (a false 42.77% drawdown that blocked every buy path)."""
         if self._short_opening or self._short_covering or getattr(self.portfolio, "_rotation_in_progress", False):
             return
         broker = self.order_manager.broker
@@ -8721,7 +8730,8 @@ class DashboardState:
 
         a = counts(after)
         longs_local = {t: round(float(pos.shares), 6) for t, pos in self.portfolio.positions.items()}
-        if counts(before) != a or {t: q for t, q in a.items() if q > 0} != longs_local or not is_usable_price(cash):
+        if (counts(before) != a or {t: q for t, q in a.items() if q > 0} != longs_local or not is_usable_price(cash)
+                or not smir.book_shorts_all_present(after, self._short_book)):
             return
         self.portfolio.short_liability = smir.short_liability(after)
         self.portfolio.cash = cash
@@ -8867,15 +8877,34 @@ class DashboardState:
                     continue
                 if pos1 is not None and float(pos1.get("shares", 0)) < 0:
                     continue
-                self._short_hold_peak()
-                price, q, why = None, b["qty"], "position closed at the broker"
                 sid = b.get("stop_order_id")
+                st = None
                 if sid:
-                    st = None
                     try:
                         st = await broker.get_order_status(sid)
                     except Exception:
                         pass
+                proof = None
+                if st is None or st.status != OrderStatus.FILLED:
+                    # 2026-12-10 (UNM): Alpaca's "no position" alone isn't proof either. From ~2:59 to 3:11 ET both
+                    # position reads said none of the 19 shorts existed while every one was still open; this
+                    # cancelled all 19 buy stops (in regular hours it would have booked 19 closes, and the
+                    # accidental-short guard would have bought all 19 back once they reappeared). A short only
+                    # closes through a buy: with no filled buy of it since it opened, the short and its stop stay.
+                    try:
+                        orders = await broker.get_closed_orders([t])
+                    except Exception:
+                        continue
+                    proof = smir.latest_cover_fill(orders, t, str(b.get("at") or ""))
+                    if proof is None:
+                        await self._sm_log("Alpaca says there's no position, but no buy of it has filled since the "
+                                           "short opened -- treating it as a bad read: the short and its buy stop "
+                                           "stay as they are", "warning", ticker=t,
+                                           once_key=f"flat-noproof-{t}-{today}")
+                        continue
+                self._short_hold_peak()
+                price, q, why = None, b["qty"], "position closed at the broker"
+                if sid:
                     if st is None or st.status != OrderStatus.FILLED:
                         # Closed some other way: its buy stop must not stay alive (it could open a long later).
                         try:
@@ -8891,6 +8920,8 @@ class DashboardState:
                                            f"({getattr(st, 'status', None)}) -- retrying next check", "error",
                                            ticker=t, once_key=f"flat-stop-{t}")
                         continue
+                if price is None and proof is not None:
+                    price = proof["filled_avg_price"]
                 if price is None:
                     price = await self._short_find_cover_price(t, b)
                 await self._short_record_close(t, price, q, why)
@@ -9054,8 +9085,33 @@ class DashboardState:
                 await self._short_cover(t, f"price ${b['last_price']:.2f} is at or over the stop "
                                            f"${want_px:.2f} with no resting stop")
                 continue
-            if not await self._short_place_stop(t) and regular:
+            # 2026-12-10 (UNM): Alpaca refuses a buy stop under its OWN quote, and outside regular hours (or in the
+            # first minutes) that quote can sit over the stop while the real price doesn't: UNM's $78.60 was refused
+            # all pre-market with its last trade $77.30, and the bot re-sent it and logged an error every 30 s.
+            # Before open + 5 a refusal never buys the short back (the price check just above still does, on the
+            # bot's own price). Outside regular hours a price refusal is tried once per day and stop price while the
+            # after-hours watch guards the level; from the open the stop goes in, or the short is bought back.
+            refused_key = f"{today}|{want_px:.2f}"
+            if not regular and b.get("stop_refused") == refused_key:
+                continue
+            note = None
+            if not settled:
+                at = (sdip.add_minutes(s_today["open"], cfg.entry_delay_minutes) if s_today else "9:35").lstrip("0")
+                note = (f" -- Alpaca's own quote is over it, the bot's last price is ${b['last_price']:.2f}; "
+                        + ("the after-hours watch keeps guarding it, and at the open the stop goes in, or the short "
+                           "is bought back if the price is over it" if not regular
+                           else f"trying again each check; from {at} the short is bought back if it still can't "
+                                f"be placed"))
+            if await self._short_place_stop(t, refused_note=note,
+                                            once_key=None if settled else f"place-refused-{t}-{refused_key}-{regular}"):
+                if b.pop("stop_refused", None) is not None:
+                    changed = True
+                continue
+            if settled:
                 await self._short_cover(t, "the buy stop could not be re-placed")
+            elif not regular and "greater than current price" in self._short_place_error:
+                b["stop_refused"] = refused_key
+                changed = True
         if changed:
             await asyncio.to_thread(_save_short_mirror_book, dict(self._short_book))
 
