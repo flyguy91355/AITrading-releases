@@ -2894,6 +2894,7 @@ class DashboardState:
             "needs_first_scan": self.needs_first_scan,
             "promotion_attempts": self.promotion_attempts,
             "market_open": self._is_market_open(),
+            "market_session": await self._market_session_now(),   # the badge's real session (2026-12-10)
             # Reconciles the "Full Scan" button's disabled/"Scanning..." state on every
             # fresh WS connection and HTTP-polling-fallback tick (2026-08-09, GitHub #61)
             # -- the button previously only ever re-enabled via the one-shot
@@ -4769,6 +4770,58 @@ class DashboardState:
             return False
         return self.market_open <= now.time() < self.market_close
 
+    async def _market_session_now(self) -> dict:
+        """The dashboard's market badge (2026-12-10, owner: "both bots say the market is closed. should they say
+        really what the market is doing? since the market stays open most of the day now"): ahs.market_session --
+        pre-market, open, after-hours, overnight or closed -- from Alpaca's calendar (the short mirror's cached
+        _stress_dip_sessions; holidays and half-days included), or the weekday calendar when the broker can't answer.
+        ah_watch = the shorts whose stop the bot watches itself right now (outside regular hours, after-hours stop on:
+        Alpaca never triggers a resting stop then). Display only: nothing that trades reads it (_is_market_open does)."""
+        now = self._now_et()
+        today, hhmm = now.date(), now.strftime("%H:%M")
+        tomorrow = today + timedelta(days=1)
+        try:
+            sessions = await self._stress_dip_sessions()
+        except Exception:  # noqa: BLE001 - the badge must never break anything
+            sessions = []
+        if sessions:
+            s_today = sdip.session_for(sessions, today.isoformat())
+            tomorrow_trades = sdip.session_for(sessions, tomorrow.isoformat()) is not None
+        else:
+            s_today = ({"open": self.market_open.strftime("%H:%M"), "close": self.market_close.strftime("%H:%M")}
+                       if today.weekday() < 5 and not self._is_holiday else None)
+            tomorrow_trades = tomorrow.weekday() < 5
+        session = ahs.market_session(bool(s_today), s_today["open"] if s_today else None,
+                                     s_today["close"] if s_today else None, tomorrow_trades, hhmm)
+        watch = 0
+        if session in ("pre", "after", "overnight") and self._short_book and self.broker_connected \
+                and not self.stopped:
+            try:
+                watch = len(self._short_book) if self._short_ah_cfg().enabled else 0
+            except ValueError:
+                watch = 0
+        return {"session": session, "label": ahs.SESSION_LABELS[session], "ah_watch": watch}
+
+    async def market_session_loop(self) -> None:
+        """Keeps the market badge current (2026-12-10): every 30 s, a market_status broadcast when the session or the
+        number of stops the bot watches changes. Replaces auto_scan_loop's open/closed transitions, which only knew
+        regular hours."""
+        last, last_err = None, ""
+        while True:
+            try:
+                d = await self._market_session_now()
+                key = (d["session"], d["ah_watch"])
+                if key != last:
+                    last = key
+                    await self.broadcast({"type": "market_status", "open": self._is_market_open(),
+                                          "market_session": d})
+                last_err = ""
+            except Exception as e:  # noqa: BLE001 - a badge must never stop anything
+                if repr(e) != last_err:
+                    last_err = repr(e)
+                    logger.warning("market badge update failed: %r", e)
+            await asyncio.sleep(30)
+
     def _exit_order_maintenance_window_open(self) -> bool:
         """True during real market hours OR the pre-open window leading up to it
         (2026-07-30, BEN incident) -- exit-order protection-gap detection/remediation
@@ -4923,11 +4976,8 @@ class DashboardState:
                     asyncio.create_task(self._capture_daily_performance_snapshot())
                     asyncio.create_task(self._capture_benchmark_snapshot())
                     self._performance_snapshot_date = today_str
-                # Dashboard market-open/closed badge (2026-08-04, owner request) --
-                # broadcast only on the actual open->closed transition, not every closed-
-                # loop tick (this branch re-runs roughly every 60s while closed).
-                if _market_was_open:
-                    await self.broadcast({"type": "market_status", "open": False})
+                # The dashboard's market badge is market_session_loop's since 2026-12-10 (the real
+                # session: pre-market, after-hours, overnight, not just open/closed).
                 _market_was_open = False
                 wait_secs, next_label = self._seconds_until_next_scan()
                 self.next_cycle_at = next_label
@@ -4943,9 +4993,6 @@ class DashboardState:
             # Market just opened — renew DAY exit orders that expired at prior close
             if not _market_was_open:
                 _market_was_open = True
-                # Dashboard market-open/closed badge (2026-08-04) -- symmetric transition
-                # broadcast for the closed->open direction above.
-                await self.broadcast({"type": "market_status", "open": True})
                 if self.order_manager:
                     asyncio.create_task(self.order_manager.sync_exit_orders())
 
@@ -16168,6 +16215,7 @@ async def startup():
     asyncio.create_task(state.market_pause_loop())
     asyncio.create_task(state.stress_dip_loop())
     asyncio.create_task(state.short_mirror_loop())
+    asyncio.create_task(state.market_session_loop())
     if state.order_manager:
         state.order_manager.on_fill = state._on_broker_fill
     asyncio.create_task(state.broker_match_loop())

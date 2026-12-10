@@ -118,6 +118,25 @@ def outside_session(today_is_session: bool, today_open: str | None, today_close:
     return None
 
 
+# The dashboard badge's words (2026-12-10, owner: "both bots say the market is closed. should they say really what
+# the market is doing? since the market stays open most of the day now").
+SESSION_LABELS = {"pre": "PRE-MARKET", "open": "OPEN", "after": "AFTER-HOURS", "overnight": "OVERNIGHT",
+                  "closed": "CLOSED"}
+
+
+def market_session(today_is_session: bool, today_open: str | None, today_close: str | None,
+                   tomorrow_is_session: bool, hhmm: str) -> str:
+    """What the market is doing at `hhmm` (ET): outside_session's "pre" / "after" / "overnight", "open" in regular
+    hours, "closed" when nothing trades (Friday 20:00 to Sunday 20:00, holidays, 17:00-20:00 after a half-day).
+    For the dashboards only: nothing that trades reads it."""
+    window = outside_session(today_is_session, today_open, today_close, tomorrow_is_session, hhmm)
+    if window:
+        return window
+    if today_is_session and today_open and today_close and str(today_open) <= hhmm < str(today_close):
+        return "open"
+    return "closed"
+
+
 def new_state() -> dict:
     """A short's after-hours state (kept in its book entry as b["ah"])."""
     return {"last_t": None, "px": None, "over": 0, "under": 0, "chasing": False,

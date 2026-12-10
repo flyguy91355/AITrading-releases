@@ -1596,7 +1596,7 @@ async function fallbackPollTick() {
     if (data.scan_status) setRunStatusUI(data.scan_status.run_status || 'running');
     if (data.promotion_attempts) renderPromotionAttempts(data.promotion_attempts);
     if (data.broker_status) updateBrokerBadge(data.broker_status);
-    setMarketStatusBadge(!!data.market_open);
+    setMarketStatusBadge(!!data.market_open, data.market_session);
     // Same Full Scan button reconciliation as the WS 'init' handler (2026-08-09,
     // GitHub #61) -- this fallback-poll path never received the one-shot
     // full_scan_done broadcast in the first place, so without this the button could
@@ -1654,7 +1654,7 @@ function handleMessage(msg) {
       if (msg.scan_status) setRunStatusUI(msg.scan_status.run_status || 'running');
       if (msg.promotion_attempts) renderPromotionAttempts(msg.promotion_attempts);
       if (msg.broker_status) updateBrokerBadge(msg.broker_status);
-      setMarketStatusBadge(!!msg.market_open);
+      setMarketStatusBadge(!!msg.market_open, msg.market_session);
       // Reconcile the Full Scan button against real server state (2026-08-09, GitHub
       // #61) -- covers a fresh connection AND a reconnect after a scan-window drop
       // that caused the one-shot full_scan_done broadcast to be missed entirely.
@@ -1786,7 +1786,7 @@ function handleMessage(msg) {
       break;
 
     case 'market_status':
-      setMarketStatusBadge(!!msg.open);
+      setMarketStatusBadge(!!msg.open, msg.market_session);
       break;
 
   }
@@ -1941,15 +1941,38 @@ async function confirmStop() {
   setRunStatusUI(data.run_status);
 }
 
-// Market open/closed badge (2026-08-04, owner request) -- init payload carries the
-// current state on load/reconnect; the market_status WS message updates it live on
-// the actual open<->close transition (auto_scan_loop broadcasts it, not every tick).
-function setMarketStatusBadge(isOpen) {
+// Market badge (2026-08-04, owner request; the real session since 2026-12-10, owner: "both bots say the market is
+// closed. should they say really what the market is doing? since the market stays open most of the day now").
+// The init payload carries market_session on load/reconnect; market_session_loop's market_status message updates it
+// when the session changes. A payload without market_session (an older server) shows OPEN / CLOSED as before.
+const MARKET_HOURS = {
+  pre: 'Pre-market: 4:00 to 9:30 AM ET',
+  open: 'Regular hours: 9:30 AM to 4:00 PM ET (1:00 PM on half-days)',
+  after: 'After-hours: from the close to 8:00 PM ET',
+  overnight: 'Overnight: 8:00 PM to 4:00 AM ET, Sunday to Thursday nights',
+  closed: 'Nothing trades: Friday 8 PM to Sunday 8 PM ET, and holidays',
+};
+function marketBadge(isOpen, ms) {
+  const session = ms && MARKET_HOURS[ms.session] ? ms.session : (isOpen ? 'open' : 'closed');
+  const word = (ms && ms.label) || (session === 'open' ? 'OPEN' : 'CLOSED');
+  const color = session === 'open' ? 'var(--green)' : session === 'closed' ? 'var(--red)' : 'var(--yellow)';
+  const n = ms && ms.ah_watch > 0 ? ms.ah_watch : 0;
+  const stops = `${n} short stop${n === 1 ? '' : 's'}`;
+  const note = n ? `bot watching ${stops}` : '';
+  let title = MARKET_HOURS[session] + '.';
+  if (session !== 'open' && session !== 'closed') {
+    title += ' Few shares trade outside regular hours, so prices jump more. Alpaca never triggers a resting stop then'
+      + (n ? `: the bot watches its ${stops} itself and buys back if the price goes over.` : '.');
+  }
+  return { word, color, note, title };
+}
+function setMarketStatusBadge(isOpen, ms) {
   const el = document.getElementById('marketStatusBadge');
   if (!el) return;
-  const stateColor = isOpen ? 'var(--green)' : 'var(--red)';
-  const stateWord = isOpen ? 'OPEN' : 'CLOSED';
-  el.innerHTML = `<span style="color:var(--text-muted);">MARKET –</span> <span style="color:${stateColor};">${stateWord}</span>`;
+  const b = marketBadge(isOpen, ms);
+  el.title = b.title;
+  el.innerHTML = `<span style="color:var(--text-muted);">MARKET –</span> <span style="color:${b.color};">${b.word}</span>`
+    + (b.note ? ` <span style="font-size:11px;font-weight:500;letter-spacing:0;color:var(--text-muted);">· ${b.note}</span>` : '');
 }
 
 // ── AI status ──────────────────────────────────────────────────────────────
