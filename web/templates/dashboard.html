@@ -3272,7 +3272,7 @@ function renderWeeklyPnlList(weeks) {
   const maxAbsPct = Math.max(...weeks.map(w => Math.abs(w.pnl_pct || 0)), 0.01);
   const rows = weeks.map(w => {
     const barPct = Math.min(Math.abs(w.pnl_pct || 0) / maxAbsPct * 100, 100);
-    const color = w.pnl >= 0 ? 'var(--green)' : 'var(--red)';
+    const color = pnlColor(w.pnl);
     const dateRange = fmtWeekRange(w.start_date, w.end_date);
     const rowCls = w.is_current ? 'pl-row pl-current' : 'pl-row';
     const pctStr = w.pnl_pct != null ? fmtPct(w.pnl_pct, true) : '—';
@@ -3281,7 +3281,7 @@ function renderWeeklyPnlList(weeks) {
       <span class="pl-price">${dateRange}${w.is_current ? ' (in progress)' : ''}</span>
       <div class="pl-bar-wrap"><div class="pl-bar" style="width:${barPct}%;background:${color}"></div></div>
       <span class="pl-pct" style="color:${color}">${pctStr}</span>
-      <span class="pl-desc" style="color:var(--text-primary)">${fmt$(w.pnl, true)}</span>
+      <span class="pl-desc" style="color:${color}">${fmt$(w.pnl, true)}</span>
     </div>`;
   }).join('');
   return `<div class="pos-detail-ladder">${rows}</div>`;
@@ -3311,7 +3311,7 @@ function renderDailyPnlList(days) {
   // No magnitude bar here (2026-08-14, owner feedback: "really meanness. just the %
   // and dollar amount will work") -- unlike renderWeeklyPnlList, which keeps its bar.
   const rows = days.map(d => {
-    const color = d.pnl >= 0 ? 'var(--green)' : 'var(--red)';
+    const color = pnlColor(d.pnl);
     const rowCls = d.is_current ? 'pl-row pl-current' : 'pl-row';
     const pctStr = d.pnl_pct != null ? fmtPct(d.pnl_pct, true) : '—';
     return `<div class="${rowCls}">
@@ -6492,14 +6492,23 @@ fetchChartDisplayConfig();
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 
+// sign=true prints the sign both ways ("+$5.00" / "-$5.00"), and none on an amount that shows as $0.00;
+// unsigned stays a bare magnitude, which the Day card's open-positions line relies on (it adds its own sign).
+// Until 2026-12-17 a signed loss printed no minus at all.
 function fmt$(v, sign = false) {
-  const prefix = sign ? (v >= 0 ? '+' : '') : '';
+  const cents = Math.round(v * 100);
+  const prefix = sign ? (cents > 0 ? '+' : cents < 0 ? '-' : '') : '';
   return prefix + '$' + Math.abs(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 function fmtPct(v, sign = false) {
   return (sign && v >= 0 ? '+' : '') + v.toFixed(2) + '%';
 }
 function pnlCls(v) { return v > 0 ? 'positive' : v < 0 ? 'negative' : 'neutral'; }
+// A P/L list row's color: green gain, red loss, plain text for one that shows as $0.00 (matches fmt$'s sign).
+function pnlColor(v) {
+  const cents = Math.round((v || 0) * 100);
+  return cents > 0 ? 'var(--green)' : cents < 0 ? 'var(--red)' : 'var(--text-primary)';
+}
 
 let deepDiveReports = {};
 let brokerConnected = false;
