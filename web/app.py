@@ -8051,6 +8051,10 @@ class DashboardState:
                            f"(shorted @ ${float(b['entry_price']):.2f}) -- {reason} | {pnl_txt}",
                            "buy" if (pnl or 0) >= 0 else "warning", ticker=t)
         asyncio.create_task(_notify(f"COVER {t} (short mirror)", f"{reason} | {pnl_txt}", tags="white_check_mark"))
+        # Recent Exits reloads only on page load or this message (2026-12-17: covers sent none).
+        await self.broadcast({"type": "trade_executed", "trade": {
+            "ticker": t, "action": "COVER", "status": "filled", "filled_price": price, "shares": q,
+            "pnl": None if pnl is None else round(pnl, 2)}})
 
     async def _short_record_partial(self, t: str, price, qty, reason: str) -> None:
         """Part of a buy-back filled before it was cancelled (CELH 2026-12-02: 8 of 14; XRAY: 1 of 49). Those shares
@@ -8068,6 +8072,9 @@ class DashboardState:
         await self._sm_log(f"COVERED {q:g} of {int(b['qty'])} shares @ ${float(price):.2f} (shorted @ "
                            f"${float(b['entry_price']):.2f}) -- part of the buy-back filled | P&L ${pnl:+,.2f}",
                            "buy" if pnl >= 0 else "warning", ticker=t)
+        await self.broadcast({"type": "trade_executed", "trade": {
+            "ticker": t, "action": "COVER", "status": "filled", "filled_price": price, "shares": q,
+            "pnl": round(pnl, 2)}})
 
     async def _short_cover(self, t: str, reason: str) -> bool:
         """Cover one short: cancel its buy stop (and confirm), re-read the real position (a
