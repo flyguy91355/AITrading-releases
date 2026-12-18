@@ -2425,6 +2425,7 @@ class DashboardState:
         self._stress_dip_refresh_retry_at: datetime | None = None
         self._stress_dip_exit_closes: dict = {}
         self._stress_dip_trail_retry_at: datetime | None = None
+        self._stress_dip_lock_retry_at: datetime | None = None
         # Short Mirror (2026-11-27) -- short mode's own state, book and in-flight sets.
         self._short_state: dict = {}
         self._short_book: dict = {}
@@ -9467,6 +9468,8 @@ class DashboardState:
                 # high is final; sell at market if the price is already under it (a gap down
                 # leaves the broker unable to hold a sell stop above the price).
                 await self._stress_dip_update_trails(sessions, today, hhmm)
+                # Short-mode lock (2026-12-18): at a close in short mode, winners keep most of their gain.
+                await self._stress_dip_short_mode_lock(sessions, today, hhmm)
                 # exit_mode "tighten" (2026-11-28): the live tightening trail, every tick.
                 await self._stress_dip_live_trail(sessions, today, hhmm)
                 await self._stress_dip_trail_breach(sessions, today, hhmm)
@@ -9827,6 +9830,62 @@ class DashboardState:
                     f"Trail raised to ${new:.2f}{'' if not old else f' (was ${old:.2f})'} -- high since the "
                     f"buy ${hi:.2f} ({gain:+.1f}%)", "success", ticker=t)
         self._stress_dip_trail_retry_at = datetime.now() + timedelta(minutes=10) if missing else None
+        await asyncio.to_thread(_save_stress_dip_book, dict(self._stress_dip_book))
+        if raised and self.order_manager and self._exit_order_maintenance_window_open():
+            asyncio.create_task(self.order_manager.sync_exit_orders())
+
+    async def _stress_dip_short_mode_lock(self, sessions: list[dict], today: str, hhmm: str) -> None:
+        """Short-mode lock (2026-12-18, owner: "do we do the same thing when going from short to long?", then "no
+        dont backtest it, build it"): the short mirror's long-mode lock (_short_long_mode_lock) mirrored for longs.
+        Once the newest session's daily bars are final and the close-check confirmed short mode AT THAT CLOSE, each
+        dip-buyer long in profit at that close has its stop raised to keep short_mode_lock_pct of the gain
+        (sdip.short_mode_lock_price). Losers keep their stop. Once per session per position, raise-only. It goes
+        into pos.trailing_stop like the nightly trail, so the existing exit-order code moves Alpaca's resting stop
+        (sync_exit_orders) and _stress_dip_trail_breach sells at market in the session if the price is already
+        under it. The live watch can turn the pause on mid-session (the shorts' side never meets this: the pause
+        turns OFF only at a close), so a close counts only once the close-check applied it (source "close",
+        last_close_date == that session) -- never a lock against the close before the switch. Every exit mode.
+        Spec: docs/superpowers/specs/2026-12-18-dip-short-mode-lock-design.md."""
+        cfg = self._stress_dip_cfg()
+        if not cfg.short_mode_lock or not self._stress_dip_book or not self._market_pause_active():
+            return
+        want = sdip.last_completed_session(sessions, today, hhmm)
+        if not want:
+            return
+        if self.market_pause.source != "close" or self.market_pause.last_close_date != want:
+            return              # short mode not (yet) confirmed at this session's close
+        todo = [t for t, b in self._stress_dip_book.items()
+                if t in self.portfolio.positions and b.get("lock_session") != want
+                and str(b.get("entry_date", "9999")) <= want]
+        if not todo:
+            return
+        if self._stress_dip_lock_retry_at and datetime.now() < self._stress_dip_lock_retry_at:
+            return
+        data = await asyncio.to_thread(_sd_recent_closes, todo)
+        raised, missing = False, False
+        for t in todo:
+            pos = self.portfolio.positions.get(t)
+            b = self._stress_dip_book.get(t)
+            if pos is None or b is None:
+                continue
+            rows = [c for d, c in data.get(t, []) if d == want]
+            if not rows or not is_usable_price(rows[-1]):
+                missing = True          # Yahoo doesn't have that session yet: try again later
+                continue
+            close = float(rows[-1])
+            b["lock_session"] = want
+            new = sdip.short_mode_lock_price(pos.entry_price, close, cfg.short_mode_lock_pct)
+            if new is not None and new > (pos.trailing_stop or 0) + 0.005:
+                old = pos.trailing_stop
+                pos.trailing_stop = new
+                b["trail"] = new
+                await self.portfolio._save_position(pos)
+                raised = True
+                gain = (close - float(pos.entry_price)) * float(pos.shares)
+                await self._sd_log(f"Short mode: stop raised to ${new:.2f}{'' if not old else f' (was ${old:.2f})'} "
+                                   f"to keep {cfg.short_mode_lock_pct:g}% of the ${gain:,.2f} gain at the {want} "
+                                   f"close ${close:.2f} (bought @ ${float(pos.entry_price):.2f})", "success", ticker=t)
+        self._stress_dip_lock_retry_at = datetime.now() + timedelta(minutes=10) if missing else None
         await asyncio.to_thread(_save_stress_dip_book, dict(self._stress_dip_book))
         if raised and self.order_manager and self._exit_order_maintenance_window_open():
             asyncio.create_task(self.order_manager.sync_exit_orders())
@@ -13253,6 +13312,9 @@ async def save_settings(payload: dict):
         # Long-mode lock (2026-12-01).
         "short_mirror.long_mode_lock": lambda v: v == "true",
         "short_mirror.long_mode_lock_pct": smir.coerce_lock_pct,
+        # Short-mode lock for the dip-buyer's longs (2026-12-18).
+        "stress_dip.short_mode_lock": lambda v: v == "true",
+        "stress_dip.short_mode_lock_pct": sdip.coerce_lock_pct,
         # The bot's own stop outside regular hours (2026-12-08).
         "short_mirror.after_hours_stop": lambda v: v == "true",
         "short_mirror.after_hours_limit_pct": ahs.coerce_pct,

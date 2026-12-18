@@ -88,6 +88,13 @@ STRESS_DIP_DEFAULTS = {
     # a clean uptrend -- close over its long-term average (TREND_DEFAULTS.period), that average rising over the last
     # slope_sessions, and the fast average over it. Off = the original close-over-the-average test only.
     "strict_trend": True,
+    # Short-mode lock (2026-12-18, owner: "do we do the same thing when going from short to long?", then "no dont
+    # backtest it, build it"): the short mirror's long-mode lock mirrored for longs. At each close the bot is in short
+    # mode (the market pause on), a long in profit at that close has its stop raised to keep short_mode_lock_pct of
+    # the gain (short_mode_lock_price). Losers keep their stop. 75 is the shorts' backtested best
+    # (docs/research/2026-12-01-short-regime-exit/); untested on longs.
+    "short_mode_lock": True,
+    "short_mode_lock_pct": 75.0,
 }
 
 # The long-term trend's numbers (config section "trend"), shared by the dip-buyer and the short mirror. period also
@@ -134,6 +141,8 @@ class StressDipConfig:
     tighten_floor_pct: float
     tighten_min_move_pct: float
     strict_trend: bool
+    short_mode_lock: bool
+    short_mode_lock_pct: float
 
 
 @dataclass(frozen=True)
@@ -237,6 +246,8 @@ def stress_dip_cfg(raw: dict | None) -> StressDipConfig:
         tighten_floor_pct=float(merged["tighten_floor_pct"]),
         tighten_min_move_pct=float(merged["tighten_min_move_pct"]),
         strict_trend=_as_bool(merged["strict_trend"]),
+        short_mode_lock=_as_bool(merged["short_mode_lock"]),
+        short_mode_lock_pct=coerce_lock_pct(merged["short_mode_lock_pct"]),
     )
 
 
@@ -494,6 +505,25 @@ def coerce_tighten_start_pct(v) -> float:
     if not math.isfinite(x) or not 0 <= x <= 50:
         raise ValueError(f"the tightening trail's start must be 0-50 (0 = the stock's own stop %), got {v!r}")
     return x
+
+
+def coerce_lock_pct(v) -> float:
+    """The short-mode lock's share of the gain to keep: 0 (the stop at the entry price) to 95 (%)."""
+    x = float(str(v).strip())
+    if not math.isfinite(x) or not 0 <= x <= 95:
+        raise ValueError(f"the short-mode lock must keep 0-95% of the gain, got {v!r}")
+    return x
+
+
+def short_mode_lock_price(entry, close, keep_pct: float) -> float | None:
+    """The sell stop that keeps keep_pct % of a long's gain at this close: entry + keep_pct% x (close - entry).
+    None for a long not in profit at the close (losers keep their stop) or an unusable price."""
+    if not (_finite(entry) and _finite(close)) or float(entry) <= 0 or float(close) <= 0:
+        return None
+    entry, close = float(entry), float(close)
+    if close <= entry:
+        return None
+    return entry + (float(keep_pct) / 100.0) * (close - entry)
 
 
 def rank_value_label(c: dict, rank_by: str, side: str) -> str:

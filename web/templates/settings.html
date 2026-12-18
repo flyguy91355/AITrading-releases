@@ -723,6 +723,26 @@ input[type=time].setting-input { font-family: monospace; }
       </div>
       <div class="setting-row">
         <div>
+          <div class="setting-label">Dip-Buyer: Lock In Winners in Short Mode <button type="button" class="info-btn" onclick="showInfo(event,'On: at each close while the bot is in short mode, a dip-buyer stock that is in profit has its stop raised to keep the share of the gain set below. Stocks that are losing keep their stop. If a stock opens under its new stop, it is sold at market. The mirror of the Short Mirror\'s long-mode lock; the 75% comes from the shorts\' backtest and has not been tested on longs. Added 2026-12-18.')">i</button></div>
+          <div class="setting-desc">Move winning longs' stops into profit when short mode starts</div>
+        </div>
+        <select class="setting-input" name="stress_dip.short_mode_lock">
+          <option value="true" {% if cfg.stress_dip.short_mode_lock in (true, "true", "True") %}selected{% endif %}>Enabled</option>
+          <option value="false" {% if cfg.stress_dip.short_mode_lock not in (true, "true", "True") %}selected{% endif %}>Disabled</option>
+        </select>
+        <div class="default-label">default<br><span class="default-val">On</span></div>
+      </div>
+      <div class="setting-row">
+        <div>
+          <div class="setting-label">Dip-Buyer: Gain to Keep % <button type="button" class="info-btn" onclick="showInfo(event,'How much of a winning stock\'s gain the raised stop keeps. 0 = the stop at the buy price (can no longer lose). Example at 75: bought at $100, closed at $110, the stop goes to $107.50.')">i</button></div>
+          <div class="setting-desc">Share of the gain the short-mode stop keeps</div>
+        </div>
+        <input type="number" class="setting-input" name="stress_dip.short_mode_lock_pct"
+               value="{{ cfg.stress_dip.short_mode_lock_pct }}" min="0" max="95" step="1">
+        <div class="default-label">default<br><span class="default-val">75%</span></div>
+      </div>
+      <div class="setting-row">
+        <div>
           <div class="setting-label">Short Mirror: Strict Long-Term Trend <button type="button" class="info-btn" onclick="showInfo(event,'On: a stock qualifies only in a clean long-term downtrend: its close is under the long-term average, that average is falling, and the short average is under it. Off: only the close-under-the-average test. On 2026-11-30, 20 of 50 short candidates were long-term uptrends that had just dipped under their 200-day.')">i</button></div>
           <div class="setting-desc">Only short bounces in clean long-term downtrends</div>
         </div>
@@ -1890,6 +1910,8 @@ const DEFAULTS = {
   'short_mirror.strict_trend': 'true',
   'short_mirror.long_mode_lock': 'true',
   'short_mirror.long_mode_lock_pct': 75,
+  'stress_dip.short_mode_lock': 'true',
+  'stress_dip.short_mode_lock_pct': 75,
   'short_mirror.after_hours_stop': 'true',
   'short_mirror.after_hours_limit_pct': 3,
   'short_mirror.after_hours_step_pct': 2,
