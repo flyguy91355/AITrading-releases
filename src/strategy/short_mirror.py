@@ -86,6 +86,14 @@ SHORT_MIRROR_DEFAULTS = {
     # (docs/research/2026-12-01-short-regime-exit/): -4.5%/yr vs -5.9% for no lock, worst drop -45% vs -52%.
     "long_mode_lock": True,
     "long_mode_lock_pct": 75.0,
+    # VIX-drop wait (2026-12-19, owner: "when the vix is so close to changing the mode... that should have been a
+    # wait and see", then "whatever the backtest says, i want it built and turned on"): no new shorts the morning
+    # after VIX fell this many points or more, close to close. Shorts already open are untouched. Backtest
+    # 2016-2026 (docs/research/2026-12-19-short-entry-wait/): the skipped shorts averaged -1.83% (42% winners)
+    # against -0.42% for the rest; the system +2.2% a year against +0.6%, worst drop -19.1% against -23.1%.
+    # A higher VIX bar instead (no shorts until VIX is over 22) skipped the BETTER shorts (-0.09% against -0.95%).
+    "vix_drop_wait": True,
+    "vix_drop_wait_points": 2.0,
     # GitHub #169 (2026-12-02, owner chose "why not more?" over a shared 20): longs still held + every short +
     # the new one stay at or under this % of equity. 150 lets about 10 shorts run beside 20 longs; without it the
     # two books could reach ~200% on margin. The long side is already bounded (free cash nets 2x the shorts).
@@ -129,6 +137,8 @@ class ShortMirrorConfig:
     long_mode_lock: bool
     long_mode_lock_pct: float
     max_gross_exposure_pct: float
+    vix_drop_wait: bool
+    vix_drop_wait_points: float
 
 
 def short_mirror_cfg(raw: dict | None) -> ShortMirrorConfig:
@@ -173,6 +183,8 @@ def short_mirror_cfg(raw: dict | None) -> ShortMirrorConfig:
         long_mode_lock=_as_bool(merged["long_mode_lock"]),
         long_mode_lock_pct=coerce_lock_pct(merged["long_mode_lock_pct"]),
         max_gross_exposure_pct=max(0.0, float(merged["max_gross_exposure_pct"])),
+        vix_drop_wait=_as_bool(merged["vix_drop_wait"]),
+        vix_drop_wait_points=coerce_vix_drop_points(merged["vix_drop_wait_points"]),
     )
 
 
@@ -193,6 +205,27 @@ def long_mode_lock_price(entry, close, keep_pct: float) -> float | None:
     if close >= entry:
         return None
     return entry - (float(keep_pct) / 100.0) * (entry - close)
+
+
+def coerce_vix_drop_points(v) -> float:
+    """The VIX-drop wait's size: a fall of this many points (over 0, at most 20) at the signal close."""
+    x = float(str(v).strip())
+    if not math.isfinite(x) or not 0 < x <= 20:
+        raise ValueError(f"the VIX drop that holds new shorts must be over 0 and at most 20 points, got {v!r}")
+    return x
+
+
+def vix_drop_wait(vix_close, vix_prev, cfg: ShortMirrorConfig) -> tuple[bool, float | None]:
+    """(wait, drop): should this morning's new shorts wait because VIX fell vix_drop_wait_points or more at the
+    signal close? drop = vix_prev - vix_close in points (positive = VIX fell), None when either close is unusable.
+    Off: never waits. On with an unusable close: waits (fail closed, like the other unreadable-data checks)."""
+    usable = all(_finite(x) and float(x) > 0 for x in (vix_close, vix_prev))
+    drop = float(vix_prev) - float(vix_close) if usable else None
+    if not cfg.vix_drop_wait:
+        return False, drop
+    if drop is None:
+        return True, None
+    return drop >= cfg.vix_drop_wait_points - 1e-9, drop
 
 
 # ---------------------------------------------------------------- the rule

@@ -1707,11 +1707,14 @@ def _sd_download_rows(tickers: list[str], period: str, chunk: int = 100):
 
 
 def _sd_compute_signals(tickers: list[str], session_date: str, vp_cfg: "vprof.VpConfig | None" = None,
-                        trend_cfg: "sdip.TrendConfig | None" = None) -> tuple[dict, float | None]:
+                        trend_cfg: "sdip.TrendConfig | None" = None,
+                        vix_closes: dict | None = None) -> tuple[dict, float | None]:
     """Thread body for the evening refresh: snapshots as of `session_date` for every ticker
     whose newest bar IS that session (stale/missing data never qualifies), plus that
     session's VIX close (None if Yahoo doesn't have it yet). With vp_cfg, each snapshot also
-    carries its volume profile (2026-11-28 pick order) -- from the same bars, no new download."""
+    carries its volume profile (2026-11-28 pick order) -- from the same bars, no new download.
+    With vix_closes, it is filled with VIX's {date: close} up to that session (2026-12-19: the
+    short mirror's VIX-drop wait reads the prior session's close)."""
     snaps: dict = {}
     vix_close = None
     # 2026-12-01: long enough for the trend period + its slope window (14 months at the old 200 days)
@@ -1721,6 +1724,8 @@ def _sd_compute_signals(tickers: list[str], session_date: str, vp_cfg: "vprof.Vp
             continue
         if t == "^VIX":
             vix_close = rows[-1]["close"]
+            if vix_closes is not None:
+                vix_closes.update({r["date"]: r["close"] for r in rows})
             continue
         snap = sdip.snapshot_from_bars(t, rows, vp_cfg, trend_cfg)
         if snap is not None:
@@ -7596,13 +7601,15 @@ class DashboardState:
                 if cfg.enabled:
                     want = sdip.last_completed_session(sessions, today, hhmm)
                     # A new session's close, or (2026-12-01) a list built under other rules / by an older version.
+                    # 2026-12-19: also a list stored before the VIX-drop wait (no prior VIX close in it).
                     if (want and (self._short_state.get("signal_date") != want
-                                  or sdip.rules_changed(self._short_state, sdip.signal_rules(cfg, self._trend_cfg(), "short")))
+                                  or sdip.rules_changed(self._short_state, sdip.signal_rules(cfg, self._trend_cfg(), "short"))
+                                  or "vix_prev_close" not in self._short_state)
                             and not self._short_refresh_in_progress
                             and not self._stress_dip_refresh_in_progress
                             and (self._short_refresh_retry_at is None
                                  or datetime.now() >= self._short_refresh_retry_at)):
-                        asyncio.create_task(self._short_refresh_signals(want))
+                        asyncio.create_task(self._short_refresh_signals(want, sdip.prior_session_date(sessions, want)))
                     if (smir.entry_window_open(sessions, today, hhmm, cfg)
                             and self._short_state.get("entries_done_date") != today
                             and not self.paused):
@@ -7631,7 +7638,7 @@ class DashboardState:
             except Exception as e:
                 logger.warning("Short mirror loop tick failed: %s", e)
 
-    async def _short_refresh_signals(self, session_date: str) -> None:
+    async def _short_refresh_signals(self, session_date: str, prev_session: str | None = None) -> None:
         if self._short_refresh_in_progress:
             return
         self._short_refresh_in_progress = True
@@ -7642,8 +7649,9 @@ class DashboardState:
                 return
             await self._sm_log(f"Short mirror: downloading daily bars for {len(tickers)} stocks + VIX "
                                f"(session {session_date})...")
+            vix_hist: dict = {}
             snaps, vix_close = await asyncio.to_thread(_sd_compute_signals, tickers, session_date,
-                                                       self._vp_cfg(), self._trend_cfg())
+                                                       self._vp_cfg(), self._trend_cfg(), vix_closes=vix_hist)
             if vix_close is None or len(snaps) < 0.5 * len(tickers):
                 self._short_refresh_retry_at = datetime.now() + timedelta(minutes=15)
                 await self._sm_log(
@@ -7673,6 +7681,9 @@ class DashboardState:
             await asyncio.to_thread(_save_short_mirror_book, dict(self._short_book))
             self._short_state = {
                 "signal_date": session_date, "vix_close": vix_close,
+                # the VIX-drop wait (2026-12-19): the close before, None when unknown (no new shorts then)
+                "vix_prev_close": vix_hist.get(prev_session) if prev_session else None,
+                "vix_prev_date": prev_session,
                 "computed_at": datetime.now().isoformat(timespec="seconds"),
                 "universe": len(tickers), "with_data": len(snaps), "candidates": cands,
                 "rank_by": cfg.rank_by, "trend_period": self._trend_cfg().period,
@@ -7696,6 +7707,10 @@ class DashboardState:
                                   for c in cands[:10])
                 msg = (f"Short mirror signals for {session_date}: VIX {vix_close:.2f} -- {len(cands)} "
                        f"qualifier(s), best first: {top10}")
+                _wait, _drop = smir.vix_drop_wait(vix_close, self._short_state["vix_prev_close"], cfg)
+                if _wait:
+                    msg += (f" -- VIX fell {_drop:.2f} points, so no new shorts next session" if _drop is not None
+                            else " -- the VIX close before is unknown, so no new shorts next session")
             await self._sm_log(msg, "success" if cands else "info")
         except Exception as e:
             self._short_state["last_error"] = str(e)
@@ -7723,6 +7738,23 @@ class DashboardState:
         if not cands:
             await self._sm_log(f"Short mirror: nothing to short today (signals from "
                                f"{self._short_state.get('signal_date')})")
+            return
+        # 2026-12-19 (owner: "when the vix is so close to changing the mode... that should have been a wait and
+        # see"): no new shorts the morning after VIX fell vix_drop_wait_points or more (fail closed when the close
+        # before is unknown). Shorts already open are untouched. docs/research/2026-12-19-short-entry-wait/.
+        wait, drop = smir.vix_drop_wait(vix, self._short_state.get("vix_prev_close"), cfg)
+        if wait:
+            sig = self._short_state.get("signal_date")
+            why = (f"VIX fell {drop:.2f} points at the {sig} close "
+                   f"({float(self._short_state['vix_prev_close']):.2f} -> {float(vix):.2f})" if drop is not None
+                   else f"the VIX close before {sig} is unknown")
+            now_s = datetime.now().isoformat(timespec="seconds")
+            statuses = self._short_state.setdefault("status", {})
+            for c in cands:
+                if c["ticker"] not in self._short_book:
+                    statuses[c["ticker"]] = {"status": "waiting", "reason": f"Waiting a day: {why}", "at": now_s}
+            await asyncio.to_thread(_save_short_mirror_state, dict(self._short_state))
+            await self._sm_log(f"Short mirror: {why} -- waiting a day, no new shorts today")
             return
         if sdip.drawdown_halted(self.portfolio.total_value, self.portfolio.peak_value, cfg.drawdown_halt_pct):
             await self._sm_log(f"Short mirror: account is {cfg.drawdown_halt_pct:.0f}%+ below its peak -- "
@@ -13312,6 +13344,9 @@ async def save_settings(payload: dict):
         # Long-mode lock (2026-12-01).
         "short_mirror.long_mode_lock": lambda v: v == "true",
         "short_mirror.long_mode_lock_pct": smir.coerce_lock_pct,
+        # The VIX-drop wait for new shorts (2026-12-19).
+        "short_mirror.vix_drop_wait": lambda v: v == "true",
+        "short_mirror.vix_drop_wait_points": smir.coerce_vix_drop_points,
         # Short-mode lock for the dip-buyer's longs (2026-12-18).
         "stress_dip.short_mode_lock": lambda v: v == "true",
         "stress_dip.short_mode_lock_pct": sdip.coerce_lock_pct,
